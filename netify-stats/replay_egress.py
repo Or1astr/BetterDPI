@@ -33,8 +33,8 @@ def compile_core(directory):
         getattr(lib, name).restype = c.c_size_t
     lib.bind_member.argtypes = [p,p,u64,u64,u64,u,u64]
     lib.decide.argtypes = [p,p,u64,u64,u64,u,u,u]
-    lib.revoke.argtypes = [p]
-    lib.revoke.restype = None
+    lib.betterdpi_revoke_group.argtypes = [p]
+    lib.betterdpi_revoke_group.restype = None
     return lib
 
 
@@ -74,7 +74,7 @@ class PacketWire(VirtualWire):
                     or previous and previous[4:]!=(scope(row),row['id'],row['birth'],identity)):
                 self.skipped += 1
                 if previous:
-                    self.lib.revoke(previous[0])
+                    self.lib.betterdpi_revoke_group(previous[0])
                 continue
             keep.add(i)
             if previous or len(self.bindings)>=MAX_BINDINGS:

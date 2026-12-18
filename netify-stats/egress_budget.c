@@ -51,7 +51,7 @@ static void reset_proof(struct cohort *g, uint64_t now)
     memset(g->votes, 0, sizeof g->votes);
 }
 
-void revoke(struct cohort *g)
+void betterdpi_revoke_group(struct cohort *g)
 {
     if (g) {
         reset_proof(g, g->last);
@@ -260,11 +260,11 @@ int decide(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
     if (!g || !m || !bytes || bytes > 65535 || !key || !cookie ||
         cookie != g->cookie || cookie != m->cookie || key != m->key ||
         permissions != REQUIRED || (direction != 1 && direction != 2)) {
-        revoke(g);
+        betterdpi_revoke_group(g);
         return 0;
     }
     if (now < g->last || now < m->sample_start) {
-        revoke(g);
+        betterdpi_revoke_group(g);
         return 0;
     }
     /* Only a repeatedly corroborated socket can resume. Other ports and

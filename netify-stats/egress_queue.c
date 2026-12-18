@@ -164,7 +164,7 @@ static struct connection *slot(const struct key *k,u64 now,int create) {
 static void cancel(struct connection *s) {
     struct state *g=groups+s->group;
     if (s->granted && s->cookie==g->cookie) {
-        revoke((struct cohort *)g->native);
+        betterdpi_revoke_group((struct cohort *)g->native);
         for (unsigned i=0;i<hints;i++)
             if (!memcmp(support[i].label,g->label,12)) support[i].until=0;
         g->cookie=0;stats[REVOKED]++;
