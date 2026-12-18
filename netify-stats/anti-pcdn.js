@@ -315,7 +315,7 @@ return view.extend({
 			messages.push(E('p', {class: 'alert-message warning'}, _('This forwarding path cannot currently enforce automatic blocks. Scoring and observation continue.') + ' ' + text(readiness.reason)));
 		if (runtime.fast_path && available && data.stale === false) {
 			messages.push(E('p', {}, _('Fast detection combines ports and checks new bytes every second. Bursts need 8 uploading peers; rotating uploads need 4 peers across 3 networks and 2 MiB of distributed evidence. A 30-minute lookback does not require waiting 30 minutes.')));
-			messages.push(E('p', {}, _('History alone cannot trigger a decision: new peers need 512 KiB of current upload, returning qualified peers need 32 KiB, with repeated upload progress. VPN and allowlist protections take priority.')));
+			if (fastPath.upload_only) messages.push(E('p', {}, _('Only uploads can be blocked. Sustained uploads to four independent networks can prepare a rule for a new peer. It takes effect only after further upload growth. VPNs, proxies, recognized calls and allowed traffic stay exempt.')));
 			messages.push(E('p', {}, _('Fast peer diversity counts IPv4 addresses and IPv6 /64 prefixes; multiple addresses do not prove multiple machines.')));
 			if (fastPath.error) messages.push(E('p', {class: 'alert-message warning'}, _('Fast detection unavailable:') + ' ' + text(fastPath.error)));
 			if (object(fastPath.history).error || fastPath.checkpoint_error) messages.push(E('p', {class: 'alert-message warning'}, _('Distribution history unavailable:') + ' ' + text(object(fastPath.history).error || fastPath.checkpoint_error)));
@@ -366,7 +366,8 @@ return view.extend({
 		}
 		history.push(table([_('Recorded at'), _('Device and connection'), _('Score and evidence'), _('Shadow decision')], list(journal.recent).slice(-20).reverse().map(function(record) {
 			var metrics = object(record.metrics);
-			var outcome = {would_block: _('Simulated block; not executed'), evidence_incomplete: _('Threshold reached; evidence incomplete'), below_threshold: _('Below threshold')}[record.outcome] || _('Decision unavailable');
+			var outcome = {would_arm: _('Conditional upload rule simulated only'), would_block: _('Simulated block; not executed'), evidence_incomplete: _('Threshold reached; evidence incomplete'), below_threshold: _('Below threshold')}[record.outcome] || _('Decision unavailable');
+			var distribution = record.sample_type === 'conditional_upload' ? metrics : object(record.history_metrics);
 			return E('tr', {class: 'tr'}, [
 				E('td', {class: 'td'}, new Date(Number(record.timestamp) * 1000).toLocaleString()),
 				E('td', {class: 'td'}, [E('div', {}, text(record.mac)), E('div', {}, tuple(record)), E('div', {}, text(record.host))]),
@@ -380,8 +381,8 @@ return view.extend({
 					record.evidence_source === 'conntrack_fast' ? E('div', {}, _('Fast distribution evidence') + ' · ' +
 						_('Seconds observed:') + ' ' + text(record.observed_seconds) + ' · ' +
 						_('Connection upload at trigger:') + ' ' + bytes(record.connection_upload_bytes)) : '',
-						record.aggregation === 'cross_port' ? E('div', {}, _('Cross-port uploading peers:') + ' ' + text(object(record.history_metrics).serving_peers) + ' · ' +
-							_('Distributed upload evidence:') + ' ' + bytes(object(record.history_metrics).distributed_upload)) : '',
+						record.aggregation === 'cross_port' ? E('div', {}, _('Cross-port uploading peers:') + ' ' + text(distribution.serving_peers) + ' · ' +
+							_('Distributed upload evidence:') + ' ' + bytes(distribution.distributed_upload)) : '',
 					E('div', {}, list(record.guards).map(guardName).join(', '))])
 			]);
 		})));
@@ -391,7 +392,9 @@ return view.extend({
 			var button = E('button', {class: 'cbi-button cbi-button-reset', click: this.release.bind(this, lease.id)}, _('Release rule'));
 			button.disabled = !!this.releasing || !available || data.stale !== false || !!data.release_pending;
 			var remaining = Number(lease.remaining);
-			var ruleState = lease.state === 'installed' ? _('Rule installed; blocking not independently verified')
+			var ruleState = lease.state === 'installed' && lease.upload_hit === true ? _('Kernel confirmed an upload drop')
+				: lease.state === 'installed' && lease.conditional === true ? _('Waiting for upload growth')
+				: lease.state === 'installed' ? _('Rule installed; blocking not independently verified')
 				: lease.state === 'unverified_cleanup_pending' ? _('Rule verification failed; cleanup pending until kernel expiry')
 					: _('Rule state is unconfirmed');
 			return E('tr', {class: 'tr'}, [E('td', {class: 'td'}, [E('div', {}, text(lease.mac)), E('div', {}, tuple(lease))]),
@@ -402,6 +405,31 @@ return view.extend({
 		dom.content(this.leasesPanel, table([_('Device and connection'), _('Rule state'), _('Time remaining'), _('Action')], leaseRows));
 		var diagnostics = [];
 		if (runtime.timestamp) diagnostics.push(E('p', {}, _('Last runtime update:') + ' ' + new Date(Number(runtime.timestamp) * 1000).toLocaleString()));
+		if (runtime.inline) {
+			var inline = object(runtime.inline), stats = object(inline.stats);
+			diagnostics.push(E('p', {}, (inline.revision === 14 ? 'R14' : 'R13') + ' · NFQUEUE · ' + (inline.active === true ? _('Running') : _('Stopped')) +
+				(inline.error ? ' (' + text(inline.error) + ')' : '')));
+			if (inline.active === true) diagnostics.push(E('p', {}, [
+				'NFQUEUE ↑ ' + text(stats.packets) + ' / ' + bytes(stats.bytes),
+				_('Connections') + ' ' + text(stats.identities) + ' (ID ≤ 1 ms · ' + text(stats.id_le_1) + ')',
+				'DROP ↑ ' + text(stats.reject_packets) + ' / ' + bytes(stats.reject_bytes)
+			].join(' · ')));
+			if (inline.active === true && inline.revision === 14) {
+				diagnostics.push(E('p', {}, [
+					_('Groups with upload drops') + ' ' + text(stats.hit_groups || 0),
+					_('Resumed uploads blocked again') + ' ' + text(stats.rechecks || 0),
+					_('Verified handoff hits') + ' ' + text(stats.assisted || 0),
+					_('Released on direction change') + ' ' + text(stats.reversed || 0)
+				].join(' · ')));
+				diagnostics.push(E('p', {}, [
+					_('Passed at this hook after the first drop') + ' ' + bytes(Number(stats.after_pass || 0) + Number(stats.after_pending || 0)),
+					_('Timing uncertain') + ' ' + bytes(stats.after_uncertain || 0)
+				].join(' · ')));
+				diagnostics.push(E('p', {}, _('Session totals cover matched groups only. Later firewall rules may still drop packets. Use WAN records to check actual egress.')));
+				if (object(inline.audit).errors || stats.missed_reports)
+					diagnostics.push(E('p', {class: 'alert-message warning'}, _('Some group observations could not be saved.')));
+			}
+		}
 		if (runtime.fast_path) diagnostics.push(E('p', {}, _('Fast counter coverage:') + ' ' + text(fastPath.matched) + ' · ' +
 			_('Connections without matching DPI identity:') + ' ' + text(fastPath.unattributed)));
 		if (fastPath.history) diagnostics.push(E('p', {}, _('Cross-port history:') + ' ' + text(fastPath.history.peers) + ' ' + _('Peers:') + ' · ' +

@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import netify_collector as collector
 import netify_rpc as rpc
@@ -158,8 +158,8 @@ class WanTest(unittest.TestCase):
         self.attribution.ports_updated = self.attribution.owners_updated = float('-inf')
         meta = self.metadata()['flow']
         self.assertEqual(self.meter.classify(meta)[0],'unattributed')
-        self.attribution.observe_client('10.0.1.2','aa:bb:cc:dd:ee:ff')
-        line = 'ipv4 2 tcp 6 100 src=10.0.1.2 dst=192.0.2.1 sport=1234 dport=443 src=192.0.2.1 dst=203.0.113.1 sport=443 dport=40000'
+        self.attribution.observe_client('198.51.100.2','aa:bb:cc:dd:ee:ff')
+        line = 'ipv4 2 tcp 6 100 src=198.51.100.2 dst=192.0.2.1 sport=1234 dport=443 src=192.0.2.1 dst=203.0.113.1 sport=443 dport=40000'
         self.attribution.egress_entries = dict(RedirectMap.egress_tuple(line,self.attribution.clients,time.monotonic()))
         self.attribution.egress_updated = time.monotonic()
         self.assertEqual(self.meter.classify(meta)[:3],('forwarded','conntrack_lan_tuple','aa:bb:cc:dd:ee:ff'))
@@ -178,6 +178,22 @@ class WanTest(unittest.TestCase):
         self.db.execute('DROP TRIGGER reject_wan')
         self.meter.add_stats(self.event(),3600)
         self.assertEqual(self.total(),(100,200))
+
+    def test_failed_cursor_replacement_does_not_publish_evictions(self):
+        with patch('netify_wan.CURSOR_LIMIT', 2):
+            for digest in ('a', 'b'):
+                self.meter.add_stats(self.event(digest=digest), 3600)
+            self.db.execute("""CREATE TEMP TRIGGER reject_cursor BEFORE INSERT ON wan_cursors
+                               BEGIN SELECT RAISE(ABORT,'simulated failure'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.meter.add_stats(self.event(digest='c'), 3600)
+            self.assertEqual((self.meter.cursor_count, self.meter.stats['cursor_evictions']), (2, 0))
+            self.assertFalse(self.meter.evicted)
+            self.assertEqual(self.total(), (200, 400))
+            self.db.execute('DROP TRIGGER reject_cursor')
+            self.meter.add_stats(self.event(digest='c'), 3600)
+            self.assertEqual((self.meter.cursor_count, self.meter.stats['cursor_evictions']), (1, 2))
+            self.assertEqual(self.total(), (300, 600))
 
     def test_archive_interface_names_signed_residual_and_hour_scope(self):
         self.meter.update_metadata(self.metadata(detected_protocol_name='OpenVPN'))
@@ -205,6 +221,69 @@ class WanTest(unittest.TestCase):
         self.assertEqual(query_wan(self.db,0,1000000,1000000),[])
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM traffic_archive').fetchone()[0],0)
 
+    def test_recovered_wan_label_only_affects_future_deltas(self):
+        self.meter.add_stats(self.event(), 200)
+        old = self.metadata(first_seen_at=201000, last_seen_at=205000,
+                            detected_protocol_name='WireGuard', total_bytes=900000)['flow']
+        self.meter.recover('wan', old, 205)
+        self.assertFalse(self.meter.metadata)
+        self.meter.recover('wan', dict(old, first_seen_at=100000), 205)
+        self.assertEqual(self.meter.stats['recovered_metadata'], 1)
+        self.assertEqual(self.total(), (100, 200))
+        self.meter.add_stats(self.event(total=600, last_seen_at=206000), 206)
+        self.assertEqual(self.total(), (200, 400))
+        self.assertEqual(dict(self.db.execute('SELECT category,upload FROM wan_hourly')),
+                         {'unattributed': 100, 'tunnel': 100})
+
+    def test_identified_tunnel_path_is_a_device_subset_across_filters_and_archive(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(collector, 'DATA_DIR', root), \
+                patch.object(collector, 'RUNTIME_DIR', root), patch.object(collector, 'DB_PATH', root+'/stats.db'), \
+                patch.object(rpc, 'DB_PATH', root+'/stats.db'):
+            instance = collector.Collector()
+            self.addCleanup(instance.db.close)
+            client, gateway = '02:00:00:00:01:02', '02:00:00:00:01:01'
+            instance.local_macs = {gateway}
+            instance.accounting.tunnels = {'tun42': ('tun', 42)}
+            instance.accounting.tunnel_route = Mock(side_effect=lambda iface, addr, peer:
+                                                   'tun42' if peer == '192.168.88.8' else None)
+            instance.proxy.lookup = lambda flow: None
+            def send(key, src, dst, sp, dp, up, down, reverse=False, local=True, name='Conference'):
+                flow = dict(digest=key, ip_protocol=17, local_ip=src, other_ip=dst,
+                            local_mac=gateway if reverse else client, other_mac=client if reverse else gateway,
+                            other_type='local' if local else 'remote', local_port=sp, other_port=dp,
+                            detected_protocol_name='RTP', detected_application_name=name)
+                header = dict(internal=True, interface='br-lan')
+                instance.update_metadata(dict(header, type='flow', flow=flow))
+                instance.add_stats(dict(header, type='flow_stats', flow=dict(digest=key, local_bytes=up,
+                                   other_bytes=down)), received_at=7300)
+            # Local and unrelated router traffic cannot be assigned to a tunnel.
+            send('other', '10.1.1.2', '10.1.1.1', 5000, 6000, 5555, 6666)
+            aliases = {}
+            instance.proxy._map_tunnel_nat(aliases, 17, (('192.168.88.8','10.1.1.2','9000','8000'),
+                                                      ('10.1.1.2','10.1.1.1','8000','9001')))
+            instance.proxy.tunnel_nat = aliases
+            instance.proxy.egress_updated = time.monotonic()
+            # Mirror both directions on the two NAT legs. Count each just once.
+            send('up', '10.1.1.2', '192.168.88.8', 8000, 9000, 900, 70)
+            send('in', '10.1.1.1', '10.1.1.2', 9001, 8000, 70, 900, reverse=True)
+            send('otherpath', '10.1.1.2', '192.0.2.99', 8002, 9000, 100, 30, local=False, name='Files')
+            instance.commit_collection()
+            def check():
+                all_rows = rpc.query_summary({'hours':0})
+                self.assertEqual(all_rows['total'], dict(upload=1000, download=100, flows=2))
+                expected = {'tun42': dict(upload=900, download=70, flows=1)}
+                self.assertEqual(all_rows['tunnel_paths'], expected)
+                self.assertEqual(all_rows['devices'][0]['tunnel_paths'], expected)
+                call = rpc.query_summary({'hours':0, 'application':'Conference', 'device':client})
+                self.assertEqual(call['total'], expected['tun42'])
+                self.assertEqual(call['applications'][0]['tunnel_paths'], expected)
+                self.assertEqual(rpc.query_summary({'application':'Files'})['tunnel_paths'], {})
+            check()
+            instance.storage._archive_classifier = Classifier(Path(__file__).parent/'rules/community-rules.json')
+            instance.storage.archive(10800+storage.DETAIL_RETENTION_SECONDS+3600)
+            self.assertTrue(instance.db.execute('SELECT 1 FROM traffic_archive').fetchone())
+            check()
+
     def test_lan_and_wan_mirrors_never_add_to_one_device_total(self):
         with tempfile.TemporaryDirectory() as root, patch.object(collector,'DATA_DIR',root), \
                 patch.object(collector,'RUNTIME_DIR',root), patch.object(collector,'DB_PATH',root+'/stats.db'):
@@ -213,7 +292,7 @@ class WanTest(unittest.TestCase):
                 instance.proxy.lookup = lambda flow:None
                 lan = self.metadata()
                 lan.update(internal=True,interface='br-lan')
-                lan['flow'].update(local_mac='aa:bb:cc:dd:ee:ff',local_ip='10.0.1.2',detected_protocol_name='WireGuard')
+                lan['flow'].update(local_mac='aa:bb:cc:dd:ee:ff',local_ip='198.51.100.2',detected_protocol_name='WireGuard')
                 instance.update_metadata(lan)
                 event = self.event()
                 event.update(internal=True,interface='br-lan')
@@ -236,7 +315,50 @@ class WanTest(unittest.TestCase):
             self.meter.add_stats(self.event(digest='a',total=600),3604)
         self.assertEqual(self.total(),(300,600))
         self.assertEqual(self.meter.stats['capacity_omitted_events'],2)
+        self.assertEqual(self.meter.stats['capacity_omitted_events_upload'],200)
+        self.assertEqual(self.meter.stats['capacity_omitted_events_download'],400)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM temp.wan_cursors').fetchone()[0],1)
+
+    def test_event_after_socket_opens_before_client_observation(self):
+        row = (('10.1.1.2','192.0.2.1','1777','443'),('192.0.2.1','203.0.113.1','443','40000'))
+        self.attribution.observe_event(6, row, created=True)
+        meta = self.metadata()['flow']
+        self.assertEqual(self.meter.classify(meta)[0], 'unattributed')
+        self.attribution.observe_client('10.1.1.2','device')
+        self.assertEqual(self.meter.classify(meta)[:3], ('forwarded','conntrack_lan_tuple','device'))
+        self.attribution.observe_event(6,(('10.1.1.3','192.0.2.1','1777','443'),row[1]),created=True)
+        self.assertEqual(self.meter.classify(meta)[0], 'unattributed')
+
+    def test_router_origin_requires_local_address_and_exact_unchanged_tuple(self):
+        m = self.metadata()['flow']
+        original = ('203.0.113.1','192.0.2.1','40000','443')
+        reply = ('192.0.2.1','203.0.113.1','443','40000')
+        with patch('netify_proxy.local_source',return_value=True):
+            self.assertEqual(self.meter.classify(m)[0], 'unattributed')
+            self.attribution.observe_event(6,(('10.1.1.2','192.0.2.1','5000','443'),reply))
+            self.assertEqual(self.meter.classify(m)[0], 'unattributed')
+            self.attribution.recent.clear()
+            self.attribution.observe_event(6,(original,reply))
+            self.assertEqual(self.meter.classify(m)[:3], ('router','conntrack_local_tuple',''))
+            self.meter.update_metadata(self.metadata())
+            self.meter.add_stats(self.event(),3600)
+            record = query_wan(self.db,0,3600,3600)[0]
+            self.assertEqual(record['router_unidentified'],dict(upload=100,download=200))
+            self.assertEqual(record['upload'],100)
+        self.attribution.local_addresses.clear()
+        with patch('netify_proxy.local_source',return_value=False):
+            self.assertEqual(self.meter.classify(m)[0], 'unattributed')
+
+    def test_new_birth_survives_guard_without_admitting_old_reports(self):
+        with patch('netify_wan.CURSOR_LIMIT',2):
+            self.meter.update_metadata(self.metadata('a'))
+            for key in ('a','b','c'):
+                self.meter.add_stats(self.event(digest=key),3600)
+            self.meter.add_stats(self.event(digest='a'),3601)
+            self.assertEqual(self.meter.stats['capacity_omitted_events'],1)
+            self.meter.update_metadata(self.metadata('a',first_seen_at=300000))
+            self.meter.add_stats(self.event(digest='a',last_seen_at=300001),3602)
+            self.assertEqual(self.total(),(400,800))
 
     def test_expired_guards_cannot_allow_old_replays_after_rotation(self):
         with patch('netify_wan.CURSOR_LIMIT',2):
@@ -303,7 +425,7 @@ class WanTest(unittest.TestCase):
         import netify_proxy as proxy
         self.attribution.want_egress=True
         listener='tcp 0 0 0.0.0.0:7892 0.0.0.0:* LISTEN 12/mihomo'
-        line='ipv4 2 tcp 6 100 src=10.0.1.2 dst=192.0.2.1 sport=1234 dport=443 src=10.0.1.1 dst=10.0.1.2 sport=7892 dport=1234'
+        line='ipv4 2 tcp 6 100 src=198.51.100.2 dst=192.0.2.1 sport=1234 dport=443 src=198.51.100.1 dst=198.51.100.2 sport=7892 dport=1234'
         with patch.object(proxy,'outbound_socket_snapshot',side_effect=subprocess.TimeoutExpired('netstat',.15)), \
                 patch.object(proxy.subprocess,'check_output',return_value=listener), \
                 patch('netify_proxy.open',return_value=io.StringIO(line)):

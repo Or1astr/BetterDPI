@@ -11,6 +11,38 @@ import netify_storage as storage
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_nat_identity_needs_a_matching_pair_and_neighbour(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        meter = accounting.InterfaceAccounting(db)
+        one = (17, '10.0.0.2', 5000, '192.168.1.1', 5001)
+        other = one[:-1] + (6000,)
+        with patch.object(accounting, 'neighbour_mac', side_effect=['b', 'unknown']) as neighbour:
+            self.assertEqual(meter.routed_mac('lan', one, 'original', 'a'), 'a')
+            self.assertEqual(meter.routed_mac('lan', other, 'snat', 'b'), 'b')
+            neighbour.assert_not_called()
+            self.assertEqual(meter.routed_mac('lan', one, 'snat', 'b'), 'b')
+            self.assertEqual(meter.routed_mac('lan', one, 'original', 'a'), 'b')
+            self.assertEqual(meter.routed_mac('lan', other, 'original', 'a'), 'a')
+            self.assertEqual(neighbour.call_count, 2)
+
+    def test_route_lookup_requires_the_current_kernel_tunnel_and_expires(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        meter = accounting.InterfaceAccounting(db)
+        meter.tunnels = {'tun7': ('tun', 8)}
+        key = ('lan', '192.168.1.4', '192.168.2.2')
+        with patch.object(accounting, 'forward_ifindex', side_effect=[8, 9, 8, OSError()]) as route, \
+                patch.object(accounting.socket, 'if_nametoindex', side_effect=[8, 10]), \
+                patch.object(accounting.time, 'monotonic', side_effect=[100, 101, 116, 132, 148]):
+            self.assertIsNone(meter.tunnel_route('tun7', key[1], key[2]))
+            self.assertEqual(meter.tunnel_route(*key), 'tun7')
+            self.assertEqual(meter.tunnel_route(*key), 'tun7')
+            route.assert_called_once_with(*key)
+            self.assertIsNone(meter.tunnel_route(*key))  # route moved to a physical device
+            self.assertIsNone(meter.tunnel_route(*key))  # interface name was reused
+            self.assertIsNone(meter.tunnel_route(*key))  # no evidence on error
+
     def test_selection_baselines_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

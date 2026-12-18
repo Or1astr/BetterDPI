@@ -14,6 +14,7 @@ netify_proxy.py
 netify_query.py
 netify_rpc.py
 netify_storage.py
+betterdpi_files.py
 netify_update.py
 netify_wan.py
 netifyd.conf
@@ -76,6 +77,7 @@ test_anti_pcdn_config.py
 test_anti_pcdn_runtime.py
 test_anti_pcdn_ui.cjs
 check_anti_pcdn_kernel.py
+check_inline_kernel.py
 bench_anti_pcdn.py
 netify_minute.py
 test_minutes.py
@@ -86,5 +88,17 @@ test_anti_pcdn_observation.py
 features/anti_pcdn/fast.py
 test_anti_pcdn_fast.py
 features/anti_pcdn/history.py
+features/anti_pcdn/wave.py
+replay_anti_pcdn.py
+replay_egress.py
+egress_budget.c
+egress_budget.h
+egress_queue.c
+inline_forward.py
+betterdpi-inline.init
+packaging/build_inline.sh
+test_egress_budget.py
+test_inline_forward.py
+test_anti_pcdn_wave.py
 test_anti_pcdn_history.py
 test_anti_pcdn_algorithm.py

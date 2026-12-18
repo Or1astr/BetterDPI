@@ -1,9 +1,14 @@
 import importlib.util
+import io
+import json
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 
 def load(name):
@@ -14,6 +19,70 @@ def load(name):
 
 
 class StatsTest(unittest.TestCase):
+    def test_rpc_bounds_reads_and_validates_arguments_before_an_action(self):
+        rpc = load('netify_rpc')
+        args = ['netify-stats', 'call', 'check_update']
+        with patch.object(rpc.sys, 'argv', args), patch.object(rpc, 'start_check', return_value={'ok': True}) as start:
+            for content in ('[]', '{', ' ' * rpc.MAX_REQUEST_BYTES + '{}', '{}'):
+                with self.subTest(size=len(content)):
+                    stream = io.StringIO(content)
+                    output = io.StringIO()
+                    with patch.object(rpc.sys, 'stdin', stream), patch.object(rpc.sys, 'stdout', output):
+                        self.assertEqual(rpc.main(), 0)
+                    self.assertLessEqual(stream.tell(), rpc.MAX_REQUEST_BYTES + 1)
+                    if content == '{}':
+                        self.assertTrue(json.loads(output.getvalue())['ok'])
+                    else:
+                        self.assertIn('error', json.loads(output.getvalue()))
+                        start.assert_not_called()
+            start.assert_called_once_with(rpc.VERSION)
+
+    def test_owned_legacy_database_survives_private_directory_upgrade(self):
+        collector, rpc = load('netify_collector'), load('netify_rpc')
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / 'netify-stats'
+            path, status = directory/'stats.db', directory/'status.json'
+            collector.DATA_DIR = collector.RUNTIME_DIR = str(directory)
+            collector.DB_PATH = rpc.DB_PATH = str(path)
+            collector.STATUS_PATH = rpc.COLLECTOR_STATUS = str(status)
+            self.assertEqual(rpc.query_summary({})['storage']['used_bytes'], 0)
+            self.assertFalse(directory.exists())
+            first = collector.Collector()
+            first.db.execute('INSERT INTO hourly VALUES (0,"mac","ip","app","UDP","host",17,3,1)')
+            first.db.commit()
+            first.db.close()
+            directory.chmod(0o755)
+            path.chmod(0o644)
+            self.assertEqual(rpc.query_summary({})['total']['upload'], 17)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+            upgraded = collector.Collector()
+            try:
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+                for active in (path, Path(str(path) + '-wal'), Path(str(path) + '-shm')):
+                    self.assertEqual(stat.S_IMODE(active.stat().st_mode), 0o600)
+                for events in (7, 9):
+                    upgraded.events = events
+                    upgraded.write_status()
+                    self.assertEqual(rpc.load_json(status)['events'], events)
+                    self.assertEqual(stat.S_IMODE(status.stat().st_mode), 0o600)
+                self.assertEqual(rpc.query_summary({})['total'], {'upload':17, 'download':3, 'flows':1})
+            finally:
+                upgraded.db.close()
+
+    def test_unsafe_storage_permissions_are_reported_without_opening_or_changing_the_database(self):
+        collector, rpc = load('netify_collector'), load('netify_rpc')
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / 'netify-stats'
+            directory.mkdir()
+            directory.chmod(0o777)
+            collector.DATA_DIR = collector.RUNTIME_DIR = str(directory)
+            collector.DB_PATH = rpc.DB_PATH = str(directory / 'stats.db')
+            self.assertIn('Unsafe owner or write permissions', rpc.query_summary({})['storage']['error'])
+            with self.assertRaises(PermissionError):
+                collector.Collector()
+            self.assertFalse(Path(collector.DB_PATH).exists())
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o777)
+
     def test_top_five_hosts_do_not_change_app_or_device_totals(self):
         import json
         collector, rpc = load('netify_collector'), load('netify_rpc')

@@ -46,7 +46,7 @@ def check_imports(trees, packages):
         if caller in ('netify_accounting', 'netify_wan', 'netify_minute', 'netify_storage', 'netify_query', 'netify_rpc'):
             assert not (name == 'netify_features' or name == 'anti_pcdn' or name.startswith('anti_pcdn.')), \
                 caller+' must not depend on optional detection'
-        if name.startswith('netify_') or name == 'anti_pcdn' or name.startswith('anti_pcdn.'):
+        if name.startswith('netify_') or name in ('betterdpi_files', 'anti_pcdn') or name.startswith('anti_pcdn.'):
             assert name in trees, caller+' imports uninstalled module '+name
             parts = name.split('.')
             for length in range(1, len(parts)):
@@ -130,7 +130,19 @@ def check(root=ROOT):
         assert body.replace('$$', '$').strip() == expected, 'Hook mismatch: '+section
     rules = json.loads((root/'rules/community-rules.json').read_text())
     assert rules.get('revision') and rules.get('source'), 'Missing rule provenance'
+    # Locally authored exact match, backed by an observation rather than an
+    # imported dataset. Upstream lists must still pin a commit and a license.
+    observed = 'cu-cn-north00002.gala.convection.cn'
+    assert rules['exact'].get(observed) == ['icloud']
+    assert rules['rule_sources']['exact'].get(observed) == 'betterdpi-reviewed'
+    assert sum(s['id'] == 'betterdpi-reviewed' for s in rules['sources']) == 1
     for source in rules.get('sources', []):
+        if source['id'] == 'betterdpi-reviewed':
+            assert source['repo'] == 'https://github.com/ProxymanApp/Proxyman/issues/594'
+            assert source['revision'] == '2022-12-09' and source['rules'] == 1
+            assert [(kind, host) for kind, table in rules['rule_sources'].items()
+                    for host, owner in table.items() if owner == source['id']] == [('exact', observed)]
+            continue
         assert source.get('repo') and re.fullmatch('[0-9a-f]{40}', source.get('revision',''))
         assert source.get('license') and 'rules/'+source['license_file'] in manifest, 'Missing source license in package'
     for name in ('acl.json','menu.json','anti-pcdn-acl.json','anti-pcdn-menu.json'):

@@ -313,6 +313,54 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(self.worker.counters['leases_installed'], 0)
         self.assertEqual(self.worker.events[-1]['kind'], 'verification_failed')
 
+    def test_confirmed_rotation_can_use_an_action_even_with_pending_ordinary_probes(self):
+        ordinary = [self.row(n) for n in range(MAX_ACTIONS)]
+        handoff = self.row(12, detection_path='confirmed_group_handoff')
+        self.worker.retries = {r['id']: (self.now, True) for r in ordinary}
+        self.engine.rows = ordinary + [handoff]
+        self.worker.evaluate(self.now)
+        self.assertEqual(self.firewall.calls[0]['id'], handoff['id'])
+        self.assertEqual(len(self.firewall.calls), MAX_ACTIONS)
+
+    def test_extra_capacity_is_bounded_and_only_for_conditional_rules(self):
+        from anti_pcdn.runtime import MAX_CONDITIONAL_ACTIONS
+        self.engine.rows = [self.row(n, detection_path='early_distribution') for n in range(12)]
+        self.worker.evaluate(self.now)
+        self.assertEqual(len(self.firewall.calls), MAX_CONDITIONAL_ACTIONS)
+        self.engine.rows = [self.row(30)]
+        self.worker.evaluate(self.now + 0.5)
+        self.assertEqual(len(self.firewall.calls), MAX_CONDITIONAL_ACTIONS)
+        self.now += 1
+        self.worker.evaluate(self.now)
+        self.assertEqual(len(self.firewall.calls), MAX_CONDITIONAL_ACTIONS + 1)
+
+    def test_rescore_after_a_queue_race_does_not_reuse_a_proposal(self):
+        from types import SimpleNamespace
+        self.worker.fast = SimpleNamespace(last_success=self.now, confirmed={},
+                                          candidates=lambda *args, **kwargs: [])
+        self.worker.applied_generation = 0
+        self.engine.rows = [self.row(1, threshold_met=True, upload=65536, evidence_source='conntrack_fast')]
+        self.worker.submit(self.event())
+        self.worker.evaluate(self.now)
+        self.assertAlmostEqual(self.worker.rescore_at, self.now + 0.1)
+        self.assertFalse(self.firewall.calls)
+        self.worker.drain_observations()
+        self.engine.rows[0].update(decision='observe', guards=['allowlisted'])
+        self.worker.evaluate(self.now + 0.1)
+        self.assertIsNone(self.worker.rescore_at)
+        self.assertFalse(self.firewall.calls)
+
+    def test_full_handoff_quota_leaves_actions_available_for_independent_candidates(self):
+        from anti_pcdn.firewall import MAX_DEVICE_LEASES
+        self.worker.applied_generation = self.worker.generation[0]
+        for n in range(MAX_DEVICE_LEASES // 2):
+            lease = self.row(n + 100, handoff_gate=True, expires=self.now + 10)
+            self.firewall.leases[lease['id']] = lease
+        regular = self.row(42)
+        self.engine.rows = [self.row(n, detection_path='confirmed_group_handoff') for n in range(MAX_ACTIONS)] + [regular]
+        self.worker.evaluate(self.now)
+        self.assertEqual([r['id'] for r in self.firewall.calls], [regular['id']])
+
     def test_action_budget_success_only_suppression_and_no_lease_renewal(self):
         self.engine.rows = [self.row(number) for number in range(20)]
         self.firewall.pending = True

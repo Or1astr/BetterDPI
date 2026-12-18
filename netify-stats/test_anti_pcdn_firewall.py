@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "features"))
 from anti_pcdn import conntrack as ct
 from anti_pcdn.firewall import (DROPPED_DOWNLOAD, DROPPED_UPLOAD, Firewall, FirewallError,
                                OWNER, SCOPED_FORWARD_PRIORITY, TABLE, capability, has_element,
-                               owned_table, run_bounded)
+                               owned_table, packet_growth_limits, recheck_short_upload, run_bounded)
 
 
 ROW = {"id": "a" * 32, "mac": "02:00:00:00:00:01", "ip": "192.168.1.2", "peer": "8.8.8.8",
@@ -73,7 +73,7 @@ class FakeNft:
                 self.drop_counters[line.split()[4]] = (0, 0)
             if line.startswith("delete counter"):
                 self.drop_counters.pop(line.split()[4], None)
-            if line.startswith("add element"):
+            if line.startswith("add element") and " by_id " in line:
                 identifier = int(line.split("{ ", 1)[1].split()[0])
                 name = line.split("jump ", 1)[1].split()[0]
                 self.elements[identifier] = name
@@ -159,6 +159,17 @@ class IdentityTests(unittest.TestCase):
                 ct.lookup(ROW)
         self.assertEqual(query.call_count, 1)
 
+    def test_exact_get_reads_counters_in_lan_direction(self):
+        identity = ct.flow_tuple(ROW)
+        counts = b''.join(ct.attribute(0x8000 | key, ct.attribute(2, struct.pack('!Q', amount)))
+                          for key, amount in ((9, 9000), (10, 2000)))
+        for direct, expected in ((True, (9000, 2000)), (False, (2000, 9000))):
+            original = identity if direct else ct.reverse(identity)
+            payload = conntrack_payload(original, reply=ct.reverse(original)) + counts
+            with self.subTest(direct=direct), mock.patch.object(ct, 'query', return_value=payload):
+                value = ct.lookup(ROW)
+                self.assertEqual((value['upload_bytes'], value['download_bytes']), expected)
+
 
 class FirewallTests(unittest.TestCase):
     def setUp(self):
@@ -172,13 +183,14 @@ class FirewallTests(unittest.TestCase):
         self.assertIsNone(self.firewall.install(row, 30, now))
         return self.firewall.install(dict(row, last_observed=now + 2), 30, now + 2)
 
-    def test_exact_two_direction_connection_and_ttl(self):
+    def test_exact_upload_only_connection_and_ttl(self):
         lease = self.install()
         self.assertEqual(lease["ct_id"], 123)
         self.assertEqual(lease["key"], (123, ct.flow_tuple(ROW), "br-lan"))
         writes = "\n".join(data for args, data in self.nft.calls if data)
         self.assertIn("ct direction original meta iifname \"br-lan\"", writes)
-        self.assertIn("ct direction reply meta oifname \"br-lan\"", writes)
+        self.assertNotIn("ct direction reply", writes)
+        self.assertNotIn('dropped_download drop', writes)
         self.assertIn("123 timeout 30s : jump lease_", writes)
         self.assertIn("ct original ip saddr 192.168.1.2 ct original proto-src 12345 ct original ip daddr 8.8.8.8 ct original proto-dst 443", writes)
         self.assertNotIn("flush", writes)
@@ -201,7 +213,8 @@ class FirewallTests(unittest.TestCase):
         lease = self.install()
         self.assertEqual(lease["lan_direction"], "reply")
         writes = "\n".join(data for args, data in self.nft.calls if data)
-        self.assertIn('ct direction original meta oifname "br-lan"', writes)
+        self.assertNotIn('ct direction original', writes)
+        self.assertNotIn('dropped_download drop', writes)
         self.assertIn('ct direction reply meta iifname "br-lan"', writes)
         self.assertIn("ct original ip saddr 8.8.8.8 ct original proto-src 443 ct original ip daddr 192.168.1.2 ct original proto-dst 12345", writes)
 
@@ -245,7 +258,7 @@ class FirewallTests(unittest.TestCase):
         writes = "\n".join(data for args, data in self.nft.calls if data)
         self.assertIn("priority %d" % SCOPED_FORWARD_PRIORITY, writes)
         self.assertIn('meta iifname "br-lan" meta oif 7 meta ipsec missing rt ipsec missing', writes)
-        self.assertIn('meta oifname "br-lan" meta iif 7 meta ipsec missing rt ipsec missing', writes)
+        self.assertNotIn('meta oifname "br-lan"', writes)
         self.assertIn('meta mark 0 ct mark 0 counter name dropped_upload drop', writes)
 
     def test_drop_totals_survive_rule_expiry_and_owned_table_cleanup(self):
@@ -379,6 +392,315 @@ class FirewallTests(unittest.TestCase):
         self.nft.document["nftables"].append({"set": {"family": "inet", "table": TABLE, "name": "old"}})
         self.assertIsNone(self.firewall.install(ROW, 30, 100))
         self.assertIn("cleanup", self.firewall.error)
+
+
+    def growth_candidate(self, inbound=False):
+        self.enable_scoped_forwarding()
+        self.firewall.audit = mock.Mock(return_value=True)
+        row = dict(ROW, ct_id=123, evidence_source='conntrack_fast', aggregation='cross_port',
+                   detection_path='continuing_distribution', threshold_basis='new_connection_total',
+                   upload=8192, download=512, connection_upload_bytes=65536,
+                   connection_download_bytes=1024, metrics={'supporting_peers': 3})
+        identity = ct.flow_tuple(row)
+        exact = dict(id=123, tuple=ct.reverse(identity) if inbound else identity,
+                     lan_direction='reply' if inbound else 'original', upload_bytes=65600, download_bytes=1152)
+        self.firewall.resolver = lambda _: exact
+        return row, exact
+
+    def test_handoff_kernel_confirmation_is_upload_only_nonrenewing_and_reaped(self):
+        for inbound in (False, True):
+            with self.subTest(inbound=inbound):
+                self.setUp()
+                row, exact = self.growth_candidate(inbound)
+                row.update(detection_path='confirmed_group_handoff', threshold_basis='same_socket_open',
+                           anchor_lease='lease_previous', handoff_until=160, upload=0, download=0)
+                lease = self.firewall.install(row, 120, 100)
+                self.assertIsNotNone(lease, self.firewall.error)
+                bounds = lease['packet_growth']
+                self.assertEqual((bounds['seconds'], bounds['arm_seconds']), (15, 5))
+                self.assertGreaterEqual(bounds['min_upload'], exact['upload_bytes']+4096)
+                self.assertGreaterEqual(bounds['min_upload'], row['connection_upload_bytes']+16*1024)
+                self.assertGreaterEqual(bounds['min_upload'], 8*bounds['max_download'])
+                script, = [data for args, data in self.nft.calls if data and '-c' not in args and 'add @' in data]
+                rules = [line for line in script.splitlines() if line.startswith('add rule')]
+                self.assertEqual(len(rules), 2)
+                self.assertIn('@'+lease['chain']+'_live', rules[0])
+                self.assertIn('ct id @pending_uploads', rules[1])
+                self.assertIn('add @'+lease['chain']+'_live', rules[1])
+                self.assertIn('timeout 5s', script)
+                self.assertNotIn('update @', script)
+                for line in rules:
+                    self.assertIn('ct direction '+('reply' if inbound else 'original'), line)
+                    for guard in ('meta oif 7','meta ipsec missing rt ipsec missing','meta mark 0 ct mark 0','meta length >= 256'):
+                        self.assertIn(guard, line)
+                chain = lease['chain']
+                self.firewall.release(row['id'], 101)
+                self.firewall.expire(105)
+                self.assertTrue(any(data and 'delete set inet '+TABLE+' '+chain+'_live' in data for _, data in self.nft.calls))
+
+    def test_live_gate_requires_exact_upload_growth_and_independent_evidence(self):
+        from anti_pcdn.fast import LIVE_PATH, LIVE_SOCKET, LIVE_GROWTH, LIVE_UPLOAD
+        for case in ('outbound', 'inbound', 'rotating', 'tcp_socket', 'old_id', 'echo',
+                     'stale', 'sparse', 'ports', 'reverse', 'not_direct', 'no_counters'):
+            with self.subTest(case=case):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                row.update(proto=17, detection_path=LIVE_PATH, threshold_basis=LIVE_SOCKET, handoff_until=130,
+                           upload=0, download=0, connection_upload_bytes=512, connection_download_bytes=128,
+                           metrics={'supporting_peers':4, 'socket_witnesses':4, 'networks':4, 'distributed_upload':1048576})
+                exact.update(upload_bytes=512, download_bytes=128)
+                if case=='tcp_socket':
+                    row['proto']=6
+                if case=='old_id':
+                    exact['id']+=1
+                if case=='echo':
+                    row['metrics']['supporting_peers']=3
+                if case=='ports':
+                    row['metrics']['socket_witnesses']=3
+                if case=='stale':
+                    row['handoff_until']=99
+                if case=='sparse':
+                    row['metrics']['distributed_upload']-=1
+                if case=='reverse':
+                    exact['download_bytes']=16384
+                if case=='not_direct':
+                    self.nft.route=[{'dev':'test-tun'}]
+                if case=='no_counters':
+                    del exact['upload_bytes']
+                if case=='rotating':
+                    row.update(threshold_basis=LIVE_GROWTH, upload=8192, connection_upload_bytes=9000)
+                    row['metrics']['socket_witnesses']=0
+                    exact['upload_bytes']=9000
+                exact['tuple']=ct.flow_tuple(row)
+                if case=='inbound':
+                    exact.update(tuple=ct.reverse(exact['tuple']),lan_direction='reply')
+                lease=self.firewall.install(row,120,100)
+                self.assertEqual(bool(lease),case in ('outbound','inbound','rotating'),self.firewall.error)
+                if not lease:
+                    continue
+                gate=lease['packet_growth']
+                self.assertGreaterEqual(gate['min_upload'],exact['upload_bytes']+LIVE_UPLOAD)
+                self.assertGreaterEqual(gate['min_upload'],8*gate['max_download'])
+                self.assertEqual((gate['seconds'],gate['arm_seconds']),(24,24))
+                script,=[v for args,v in self.nft.calls if v and '-c' not in args and 'add @' in v]
+                uplink='reply' if case=='inbound' else 'original'
+                self.assertIn('ct %s bytes >= %d' % (uplink,gate['min_upload']),script)
+                self.assertNotIn('dropped_download drop',script)
+                self.assertNotIn('update @',script)
+                for line in script.splitlines():
+                    if ' drop comment ' in line:
+                        self.assertIn('ct direction %s meta iifname "br-lan" meta oif 7' % uplink,line)
+                        self.assertIn('meta mark 0 ct mark 0',line)
+
+    def test_waiting_socket_gate_requires_anchor_and_keeps_stricter_floor(self):
+        from anti_pcdn.fast import HANDOFF_PATH, WAITING_SOCKET, LIVE_UPLOAD
+        for case in ('valid','unconfirmed','reverse','one_way','short_ttl'):
+            with self.subTest(case=case):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                row.update(proto=17, detection_path=HANDOFF_PATH, threshold_basis=WAITING_SOCKET,
+                           anchor_lease='proof' if case!='unconfirmed' else None, handoff_until=106 if case=='short_ttl' else 130,
+                           upload=0, download=0, connection_upload_bytes=540,
+                           connection_download_bytes=0 if case=='one_way' else 230)
+                exact.update(tuple=ct.flow_tuple(row), upload_bytes=551, download_bytes=5555 if case=='reverse' else 240)
+                installed=self.firewall.install(row,60,100)
+                self.assertEqual(bool(installed),case in ('valid','short_ttl'))
+                if installed:
+                    limit=installed['packet_growth']
+                    self.assertEqual(limit['seconds'],6 if case=='short_ttl' else 24)
+                    self.assertGreaterEqual(limit['min_upload'],551+LIVE_UPLOAD)
+                    self.assertTrue(self.firewall.audit.call_args.kwargs['upload_only'])
+
+    def test_paused_handoff_uses_strong_asymmetric_growth_for_late_activation(self):
+        from anti_pcdn.firewall import burst_limits
+        row, exact = self.growth_candidate()
+        row.update(detection_path='confirmed_group_handoff', threshold_basis='window_growth',
+                   anchor_lease='previous', handoff_until=155, upload=32768, download=256,
+                   threshold_met=True, decision='block', proto=17, dport=44019)
+        exact['tuple'] = ct.flow_tuple(row)
+        lease = self.firewall.install(row,120,100)
+        limits = lease['packet_growth']
+        self.assertEqual(limits['arm_seconds'],5)
+        self.assertEqual(limits['burst_seconds'],15)
+        self.assertEqual(len(limits['burst_limits']),2)
+        script = next(data for args,data in self.nft.calls if data and '-c' not in args and 'add @' in data)
+        for up,down in limits['burst_limits']:
+            self.assertGreaterEqual(up-exact['upload_bytes'],16*(down-exact['download_bytes']))
+            self.assertGreaterEqual(up-row['connection_upload_bytes'],16*(down-row['connection_download_bytes']))
+            self.assertGreaterEqual(up,16*down)
+            self.assertIn('ct original bytes >= %d ct reply bytes <= %d' % (up,down),script)
+        for line in (l for l in script.splitlines() if l.startswith('add rule')):
+            for marker in ('ct direction original','meta mark 0 ct mark 0','meta oif 7','meta length >= 256'):
+                self.assertIn(marker,line)
+        for bad in (dict(proto=6),dict(guards=['protected_transport']),dict(anchor_lease=None),
+                    dict(threshold_met=False),dict(metrics={'supporting_peers':2})):
+            self.assertFalse(burst_limits(dict(row,**bad),exact,(100,10)))
+
+    def test_handoff_cannot_fall_back_to_unconditional_rule(self):
+        for case in ('forward_only','direction_changed','too_small','expired','unsupported','no_witness'):
+            with self.subTest(case=case):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                row.update(detection_path='confirmed_group_handoff', threshold_basis='window_growth',
+                           anchor_lease='lease_previous', handoff_until=159, upload=32768, download=1024)
+                if case == 'forward_only':
+                    self.nft.doc = document()
+                    self.firewall.wan_scope = ()
+                    self.firewall.checked_at = 100
+                elif case == 'direction_changed':
+                    exact['download_bytes'] += 32000
+                elif case == 'too_small':
+                    row['upload'] = 8191
+                elif case == 'expired':
+                    row['handoff_until'] = 100
+                elif case == 'unsupported':
+                    self.firewall.handoff_supported = False
+                else:
+                    row['metrics'] = {'supporting_peers':2}
+                self.assertIsNone(self.firewall.install(row, 120, 100))
+                self.assertFalse(self.firewall.leases)
+
+    def test_rotated_open_credits_verified_growth_and_requires_a_fresh_uplink_packet(self):
+        from anti_pcdn.fast import ROTATED_OPEN
+        from anti_pcdn.firewall import handoff_growth_limits
+        row, exact = self.growth_candidate()
+        row.update(threshold_basis=ROTATED_OPEN, anchor_lease='lease_previous',
+                   connection_upload_bytes=8192, connection_download_bytes=256)
+        exact.update(upload_bytes=20480, download_bytes=384)
+        self.assertEqual(handoff_growth_limits(row, exact), (24576,896))
+        row['connection_upload_bytes']=8191
+        self.assertIsNone(handoff_growth_limits(row, exact))
+        row['connection_upload_bytes']=8192
+        exact['download_bytes']=8192
+        self.assertIsNone(handoff_growth_limits(row, exact))
+
+    def test_earlier_detection_requires_conditional_direct_wan_upload(self):
+        from anti_pcdn.fast import EARLY_PATH
+        for case in ('ok', 'reverse', 'no_score_evidence', 'stale', 'unsupported', 'no_wan', 'protected'):
+            with self.subTest(case=case):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                row.update(detection_path=EARLY_PATH, threshold_basis='window_growth',
+                           connection_upload_bytes=150000, upload=140000, prior_upload_observed=99,
+                           metrics={'networks':4, 'distributed_upload':1048576, 'supporting_peers':3})
+                exact['upload_bytes'] = 160000
+                if case == 'reverse':
+                    exact['download_bytes'] = 16000
+                if case == 'no_score_evidence':
+                    row['metrics']['distributed_upload'] = 1048575
+                if case == 'stale':
+                    row['prior_upload_observed'] = 92
+                if case == 'unsupported':
+                    self.firewall.handoff_supported = False
+                if case == 'no_wan':
+                    self.nft.doc = document()
+                    self.firewall.wan_scope = ()
+                    self.firewall.checked_at = 100
+                if case == 'protected':
+                    row['guards'] = ['protected_transport']
+                lease = self.firewall.install(row, 120, 100)
+                self.assertEqual(bool(lease), case == 'ok', self.firewall.error)
+                if lease:
+                    self.assertTrue(lease['handoff_gate'])
+                    self.assertGreaterEqual(lease['packet_growth']['min_upload'], 164096)
+                    self.assertLessEqual(lease['packet_growth']['seconds'], 15)
+                    self.assertEqual(lease['packet_growth']['arm_seconds'], 5)
+
+    def test_staggered_single_growth_can_only_arm_a_directional_gate(self):
+        from anti_pcdn.fast import EARLY_PATH, STAGGERED
+        for case in ('ok', 'below', 'download', 'wrong_id', 'unsupported'):
+            with self.subTest(case=case):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                row.update(detection_path=EARLY_PATH, threshold_basis=STAGGERED,
+                           upload=65536, download=120, latest_upload_bytes=65536,
+                           metrics={'networks':4, 'distributed_upload':1048576, 'supporting_peers':3})
+                if case == 'below':
+                    row['latest_upload_bytes'] -= 1
+                if case == 'download':
+                    exact['download_bytes'] += 10000
+                if case == 'wrong_id':
+                    exact['id'] += 1
+                if case == 'unsupported':
+                    self.firewall.handoff_supported = False
+                lease = self.firewall.install(row, 120, 100)
+                self.assertEqual(bool(lease), case == 'ok', self.firewall.error)
+                if lease:
+                    self.assertTrue(lease['handoff_gate'])
+                    self.assertGreaterEqual(lease['packet_growth']['min_upload'], exact['upload_bytes']+4096)
+                    self.assertLessEqual(lease['packet_growth']['max_download'], exact['download_bytes']+512)
+
+    def test_flat_short_flow_arms_only_a_five_second_guarded_upload(self):
+        for inbound in (False, True):
+            with self.subTest(inbound=inbound):
+                self.setUp()
+                row, exact = self.growth_candidate(inbound)
+                lease = self.firewall.install(row, 120, 100)
+                self.assertIsNotNone(lease)
+                bounds = lease['packet_growth']
+                up, down = bounds['min_upload'], bounds['max_download']
+                self.assertEqual((up, down, bounds['seconds']), (70144, 2176, 5))
+                self.assertEqual(recheck_short_upload(row, exact, False), 'awaiting_upload_growth')
+                self.assertEqual(recheck_short_upload(row, dict(upload_bytes=up, download_bytes=down), False), '')
+                writes = [data for args, data in self.nft.calls if data and '-c' not in args and 'timeout 5s' in data]
+                script, = writes
+                line, = [line for line in script.splitlines() if line.startswith('add rule')]
+                uplink, reverse = ('reply', 'original') if inbound else ('original', 'reply')
+                self.assertIn('ct direction %s meta iifname "br-lan" meta oif 7' % uplink, line)
+                self.assertIn('meta ipsec missing rt ipsec missing', line)
+                self.assertIn('meta length >= 256 meta mark 0 ct mark 0 ct %s bytes >= %d ct %s bytes <= %d' %
+                              (uplink, up, reverse, down), line)
+                self.assertIn('counter name dropped_upload drop', line)
+                self.assertFalse(any('dropped_download drop' in text for text in script.splitlines()))
+                self.assertEqual(self.firewall.audit.call_args.kwargs['packet_growth'], bounds)
+                self.nft.drop_counters[lease['chain'] + '_up'] = (1, 512)
+                self.assertTrue(self.firewall.sample_drops())
+                hits = [c for c in self.firewall.audit.call_args_list if c.args[0] == 'first_drop']
+                self.assertEqual([c.kwargs['direction'] for c in hits], ['upload'])
+                self.assertEqual(self.firewall.expire(107), [row['id']])
+
+    def test_packet_growth_fails_open_for_protection_direction_and_unsupported_kernels(self):
+        for condition in ('guard', 'tunnel', 'id', 'witness', 'download', 'unsupported'):
+            with self.subTest(condition=condition):
+                self.setUp()
+                row, exact = self.growth_candidate()
+                if condition == 'guard':
+                    row['guards'] = ['allowlisted']
+                elif condition == 'tunnel':
+                    self.nft.route = [{"dev": "test-tun"}]
+                elif condition == 'id':
+                    exact['id'] += 1
+                elif condition == 'witness':
+                    row['metrics']['supporting_peers'] = 2
+                elif condition == 'download':
+                    exact['download_bytes'] += 8192
+                else:
+                    def unsupported(args, data=None):
+                        if '-c' in args and 'ct original bytes' in (data or ''):
+                            raise FirewallError('unsupported accounting')
+                        return self.nft(args, data)
+                    self.firewall.runner = unsupported
+                self.assertIsNone(self.firewall.install(row, 120, 100))
+                self.assertFalse(self.nft.elements)
+                if condition == 'unsupported':
+                    self.assertFalse(self.firewall.growth_gate_supported)
+                    exact['upload_bytes'] += 8192
+                    lease = self.firewall.install(row, 120, 100.2)
+                    self.assertIsNotNone(lease)
+                    self.assertNotIn('packet_growth', lease)
+
+    def test_packet_growth_shared_bounds_hold_even_at_the_download_ceiling(self):
+        row, exact = self.growth_candidate()
+        for checked_up in (65536, 67000, 69000):
+            for checked_down in (1024, 1800, 2800):
+                exact.update(upload_bytes=checked_up, download_bytes=checked_down)
+                low, high = packet_growth_limits(row, exact)
+                self.assertGreaterEqual(low - checked_up, 4096)
+                for n in (checked_down, high):
+                    self.assertGreaterEqual(low - checked_up, 4 * (n - checked_down))
+                    self.assertEqual(recheck_short_upload(row, dict(upload_bytes=low, download_bytes=n), False), '')
+        exact['upload_bytes'] = 2 ** 63 - 1
+        self.assertIsNone(packet_growth_limits(row, exact))
 
 
 if __name__ == "__main__":

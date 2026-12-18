@@ -5,10 +5,12 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 import netify_storage as storage
 from netify_accounting import InterfaceAccounting
+from netify_minute import MinuteSeries
 
 
 def original_schema(db):
@@ -61,6 +63,93 @@ class StorageTests(unittest.TestCase):
         clock = patch.object(storage.time, "time", return_value=100000)
         clock.start()
         self.addCleanup(clock.stop)
+
+    def test_settings_refresh_after_replace_error_and_removal(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage, 'CONFIG_PATH', directory+'/settings.json'), \
+                patch.object(storage, 'read_settings_snapshot', wraps=storage.read_settings_snapshot) as read:
+            cached = storage.CollectorSettings()
+            self.assertEqual(cached.read()['max_storage_mib'], 0)
+            self.assertIs(cached.read(), cached.read())
+            self.assertEqual(read.call_count, 1)
+            storage.update_settings({'interface': 'wan', 'max_storage_mib': 8})
+            self.assertEqual((cached.read()['interface'], cached.read()['max_storage_mib']), ('wan', 8))
+            self.assertEqual(read.call_count, 2)
+            storage._save_settings({'max_storage_mib': 1})
+            self.assertIsNone(cached.read()['max_storage_mib'])
+            storage._save_settings({'max_storage_mib': 4})
+            self.assertEqual(cached.read()['max_storage_mib'], 4)
+            os.unlink(storage.CONFIG_PATH)
+            self.assertEqual(cached.read()['max_storage_mib'], 0)
+
+    def test_label_counts_backfill_once_and_follow_rows_not_deltas(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            original_schema(db)
+            storage.compact_schema(db)
+            values = (0, 'dev', 'ip', 'App', 'TLS', 'example.org', 4, 2, 1)
+            storage.record_hourly(db, values)
+            writer = storage.HourlyWriter(db)
+            writer.write(values)
+            writer.write((3600, *values[1:]))
+            writer.write((7200, 'dev', 'ip', 'Other', 'UDP', 'example.net', 1, 1, 1))
+            db.commit()
+
+            def verify():
+                self.assertEqual(db.execute('SELECT * FROM hourly_label_refs ORDER BY 1,2').fetchall(),
+                                 db.execute('SELECT app_id,protocol_id,COUNT(*) FROM hourly_data GROUP BY 1,2 ORDER BY 1,2').fetchall())
+
+            verify()
+            # A pre-upgrade v5 database has neither references nor triggers.
+            for name in ('label_insert', 'label_change', 'label_delete'):
+                db.execute('DROP TRIGGER ' + name)
+            db.execute('DROP TABLE hourly_label_refs')
+            storage.compact_schema(db)
+            verify()
+            traces = []
+            db.set_trace_callback(traces.append)
+            storage.compact_schema(db)
+            db.set_trace_callback(None)
+            self.assertFalse(any('INSERT INTO hourly_label_refs' in sql for sql in traces))
+            db.execute('UPDATE hourly_data SET (app_id,protocol_id)=(SELECT app_id,protocol_id FROM hourly_data WHERE bucket=7200) WHERE bucket=0')
+            db.execute('DELETE FROM hourly_data WHERE bucket=3600')
+            verify()
+            db.rollback()
+            verify()
+            db.execute('DROP TRIGGER label_delete')
+            db.execute('DELETE FROM hourly_data WHERE bucket=7200')
+            storage.compact_schema(db)
+            verify()
+
+    def test_sweep_resumes_after_live_prefix_without_scanning_hourly_history(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            original_schema(db)
+            storage.compact_schema(db)
+            count = 2 * storage.GC_SCAN_ROWS
+            db.executemany('INSERT INTO hourly VALUES (?,?,?,?,?,?,?,?,?)',
+                           ((0,'dev','ip','App','TLS',str(n),1,1,1) for n in range(count)))
+            db.executemany('INSERT INTO traffic_hosts(value,lookup_hash) VALUES (?,netify_host_key(?))',
+                           ((str(n),)*2 for n in range(count, count+3)))
+            progress = storage.DimensionSweep()
+            positions = []
+            deleted = 0
+            statements = []
+            db.set_trace_callback(statements.append)
+            for _ in range(12):
+                result = storage.prune_dimensions(db, deadline=0, progress=progress)
+                positions.append((progress.table_index, progress.last_id))
+                deleted += result['removed']
+                if result['complete']:
+                    break
+            db.set_trace_callback(None)
+            self.assertTrue(result['complete'])
+            self.assertEqual(positions, sorted(set(positions)))
+            self.assertEqual(deleted, 3)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM traffic_hosts').fetchone()[0], count)
+            lookups = [sql for sql in statements if sql.startswith('SELECT id, NOT EXISTS')]
+            self.assertGreaterEqual(len(lookups), 6)
+            for sql in lookups:
+                plan = ' '.join(row[-1] for row in db.execute('EXPLAIN QUERY PLAN ' + sql))
+                for child in ('hourly_data', 'hourly_label_refs', 'traffic_archive'):
+                    self.assertNotIn('SCAN ' + child, plan)
 
     def test_v2_migration_verifies_raw_values_and_rolls_back_on_mismatch(self):
         with sqlite3.connect(':memory:') as db:
@@ -374,6 +463,10 @@ class StorageTests(unittest.TestCase):
             storage.compact_schema(db)
             db.executemany('INSERT INTO hourly VALUES (?,?,?,?,?,?,?,?,?)',
                 ((i//9000*3600,'mac','ip','Unknown','TLS',str(i)+'x'*180+'.example',1,2,1) for i in range(18000)))
+            MinuteSeries(db)
+            device = db.execute('SELECT id FROM traffic_devices').fetchone()[0]
+            db.executemany('INSERT INTO device_minutes VALUES (?,?,5,7)', ((t, device) for t in (0,60,3600)))
+            db.executemany('INSERT INTO minute_coverage VALUES (?,7,0)', ((0,), (120,), (3600,)))
             db.commit()
             self.assertGreater(storage.footprint(path)['used_bytes'],4*storage.MIB)
             before = checksum(db)
@@ -392,7 +485,15 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(policy.take_pruned_buckets(), ())
             self.assertEqual((policy.pruned_hours, policy.last_pruned), (0,0))
             self.assertEqual(checksum(db), before)
+            self.assertEqual(db.execute('SELECT bucket FROM device_minutes ORDER BY bucket').fetchall(), [(0,), (60,), (3600,)])
+            self.assertEqual(db.execute('SELECT bucket,fault FROM minute_coverage ORDER BY bucket').fetchall(), [(0,0), (120,0), (3600,0)])
             policy.maintain()
+            # A new reader sees the chart invalidation even if the collector
+            # stops before consuming its in-memory cleanup notification.
+            with closing(sqlite3.connect(path)) as reader:
+                self.assertEqual(reader.execute('SELECT bucket FROM device_minutes').fetchall(), [(3600,)])
+                self.assertEqual(reader.execute('SELECT bucket,fault FROM minute_coverage ORDER BY bucket').fetchall(),
+                                 [(0,1), (60,1), (120,0), (3600,0)])
             self.assertEqual(policy.take_pruned_buckets(), {0})
             self.assertEqual(policy.take_pruned_buckets(), ())
             self.assertEqual(policy.pruned_hours, 1)
@@ -545,6 +646,57 @@ class ArchiveTests(unittest.TestCase):
                 break
         self.assertFalse(self.policy.archive_pending)
 
+    def test_quiet_ticks_do_no_sql_and_configuration_and_backlog_are_prompt(self):
+        policy = self.policy
+        settings = storage.settings_snapshot({})
+        with patch.object(storage.time, 'monotonic', return_value=0) as clock, \
+                patch.object(storage.time, 'time', return_value=self.now), \
+                patch.object(policy, 'checkpoint', wraps=policy.checkpoint) as checkpoint, \
+                patch.object(policy, 'archive', wraps=policy.archive) as archive:
+            policy.tick(0, settings)
+            traces = []
+            self.db.set_trace_callback(traces.append)
+            for t in range(3, 60, 3):
+                clock.return_value = t
+                policy.tick(t, settings)
+            self.db.set_trace_callback(None)
+            self.assertEqual(traces, [])
+            self.assertEqual((archive.call_count, checkpoint.call_count), (1, 1))
+            clock.return_value = 60
+            policy.tick(60, settings)
+            self.assertEqual((archive.call_count, checkpoint.call_count), (2, 1))
+            self.write(self.cutoff-3600)
+            self.db.commit()
+            clock.return_value = 63
+            policy.tick(63, storage.settings_snapshot({'max_storage_mib': 8}))
+            self.assertEqual((policy.limit, checkpoint.call_count), (8, 2))
+            policy.tick(64, storage.settings_snapshot({'max_storage_mib': 'invalid'}))
+            self.assertTrue(policy.error)
+            policy.archive_pending = True
+            clock.return_value = 66
+            policy.tick(66, settings)
+            self.assertEqual((policy.error, policy.limit, archive.call_count), ('', 0, 3))
+            self.assertEqual(self.db.execute('SELECT upload FROM traffic_archive').fetchone()[0], 10)
+
+    def test_protected_hour_does_not_freeze_other_lan_hours_interface_or_wan(self):
+        protected = self.cutoff-7200
+        self.write(protected)
+        self.write(self.cutoff-3600)
+        self.db.execute('INSERT INTO interface_hourly VALUES (?, ?, 5, 6, ?, ?, 0)',
+                        (protected, 'wan', protected, protected+1))
+        self.db.execute('INSERT INTO wan_hourly VALUES (?, ?, ?, ?, ?, ?, ?, 7, 8, 1, ?)',
+                        (protected, 'wan', 'direct', 'forward', 'dev', 'peer', 'TCP', protected+1))
+        self.policy.archive_guard = lambda: {protected}
+        self.drain()
+        self.assertEqual(self.db.execute('SELECT bucket FROM hourly_data').fetchall(), [(protected,)])
+        self.assertEqual(self.db.execute('SELECT upload FROM interface_archive').fetchone(), (6,))
+        self.assertEqual(self.db.execute('SELECT upload FROM wan_archive').fetchone(), (7,))
+        self.assertEqual(self.policy.take_pruned_buckets(), {self.cutoff-3600})
+        self.policy.archive_guard = lambda: set()
+        self.drain()
+        self.assertEqual(self.policy.take_pruned_buckets(), {protected})
+        self.assertEqual(self.db.execute('SELECT SUM(upload) FROM traffic_archive').fetchone(), (20,))
+
     def test_boundary_totals_frozen_classification_and_domain_removal(self):
         for host, app, proto in [('chatgpt.com','Unknown','TLS'),
                                   ('unmatched.example','Unknown','TLS'),
@@ -658,17 +810,12 @@ class ArchiveTests(unittest.TestCase):
         self.db.execute('CREATE TABLE padding(value BLOB)')
         self.db.execute('INSERT INTO padding VALUES (zeroblob(5000000))')
         self.db.commit()
-        # Stop at the first archive deletion to inspect the eviction order.
-        real_prune = storage.prune_dimensions
-        def stop_after_archive(*args, **kwargs):
-            result = real_prune(*args, **kwargs)
-            if not self.db.execute('SELECT 1 FROM traffic_archive').fetchone():
-                result['complete'] = False
-            return result
+        # Removing a summary should only recheck the two affected IDs.
         with patch.object(storage.time,'time',return_value=self.now), \
                 patch.object(storage,'read_limit',return_value=4), \
-                patch.object(storage,'prune_dimensions',side_effect=stop_after_archive):
+                patch.object(storage,'prune_dimensions',wraps=storage.prune_dimensions) as prune:
             self.policy.maintain()
+        self.assertEqual(prune.call_count, 1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM traffic_archive').fetchone()[0],0)
         self.assertEqual(self.db.execute('SELECT upload FROM hourly_data').fetchone()[0],10)
 
@@ -683,6 +830,31 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM hourly_data').fetchone()[0],1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM traffic_archive').fetchone()[0],0)
         self.drain()  # A repaired rules file must work without restarting.
+
+    def test_archive_rules_error_preserves_unlimited_data_but_respects_an_explicit_cap(self):
+        old = self.cutoff - 3600
+        self.write(self.now, app='netify.current')
+        self.db.executemany('INSERT INTO hourly VALUES (?,?,?,?,?,?,?,?,?)',
+            ((old, 'mac', 'ip', 'app', 'UDP', str(i) + 'x'*190 + '.example', 1, 1, 1) for i in range(20000)))
+        self.db.commit()
+        self.assertGreater(storage.footprint(self.path)['used_bytes'], 4 * storage.MIB)
+        bad = self.classifier_factory()
+        bad.error = 'missing rules'
+        with patch('netify_classify.Classifier', return_value=bad), patch.object(storage.time, 'time', return_value=self.now):
+            with patch.object(storage, 'read_limit', return_value=0):
+                self.policy.maintain()
+                self.assertIn('missing rules', self.policy.status()['error'])
+                self.assertEqual(self.policy.take_pruned_buckets(), ())
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM hourly_data').fetchone()[0], 20001)
+            with patch.object(storage, 'read_limit', return_value=4):
+                self.policy.maintain()
+                self.assertEqual(self.policy.take_pruned_buckets(), {old})
+                self.assertEqual(self.db.execute('SELECT bucket,upload FROM hourly_data').fetchall(), [(self.now, 10)])
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM traffic_archive').fetchone()[0], 0)
+        self.policy.last_archive_check = float('-inf')
+        with patch.object(storage, 'read_limit', return_value=0), patch.object(storage.time, 'time', return_value=self.now):
+            self.policy.maintain()
+        self.assertEqual(self.policy.status()['error'], '')
 
     def test_clock_rollback_does_not_assign_cumulative_bytes_to_recent_hours(self):
         self.write(self.cutoff-3600)

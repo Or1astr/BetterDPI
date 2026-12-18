@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,34 @@ def write(writer, timestamp=BASE, mac=MAC, ip='192.168.1.2', upload=100, downloa
 
 
 class MinuteTests(unittest.TestCase):
+    def test_same_minute_flush_avoids_recounts_until_row_limit_is_at_risk(self):
+        with database() as (db, writer, series), patch.object(minute, 'MAX_ROWS', 3):
+            devices = [write(writer, ip='192.0.2.' + str(i)) for i in range(1, 5)]
+            trace = []
+            db.set_trace_callback(trace.append)
+            for index in range(3):
+                series.add(BASE, devices[0], 1, 2)
+                series.flush(BASE + index * 3)
+            self.assertEqual(trace.count('SELECT COUNT(*) FROM device_minutes'), 1)
+            for device in devices[1:]:
+                series.add(BASE, device, 1, 2)
+            series.flush(BASE + 9)
+            db.set_trace_callback(None)
+            self.assertEqual(trace.count('SELECT COUNT(*) FROM device_minutes'), 2)
+            self.assertEqual(series.counters['pruned_rows'], 4)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM device_minutes').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT fault FROM minute_coverage').fetchone(), (1,))
+
+    def test_missing_device_cannot_be_reported_as_a_complete_zero(self):
+        with database() as (db, _writer, series):
+            series.heartbeat(BASE, True)
+            series.heartbeat(BASE + 3, True)
+            series.add(BASE, 1, 50, 20)
+            series.flush(BASE + 3)
+            point = minute.query_series(db, BASE, BASE + 3)['timeline'][0]
+            self.assertEqual((point['coverage'], point['upload'], series.counters['missing_device_rows']),
+                             ('missing', None, 1))
+
     def test_legacy_history_is_not_split_into_invented_minutes(self):
         db = sqlite3.connect(':memory:')
         try:
@@ -292,6 +321,96 @@ class CollectorMinuteTests(unittest.TestCase):
             self.assertEqual([(row['upload'], row['download']) for row in rows], [(100, 200), (None, None)])
             self.assertEqual(instance.db.execute('SELECT SUM(upload),SUM(download) FROM hourly').fetchone(), (100, 200))
 
+    def test_counter_cursor_commits_with_bytes_and_never_attaches_old_reports(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            event = self.event(upload=8192, download=0)
+            event['flow'].update(total_bytes=8192, last_seen_at=(BASE+10)*1000)
+            c.add_stats(event, BASE+98)
+            c.add_stats(event, BASE+99)
+            self.assertEqual(c.lan_stats['duplicates_upload'], 8192)
+            self.assertEqual(c.lan_stats['time_corrected'], 1)
+            self.assertEqual(c.upload, 8192)
+            c.minutes.flush(BASE+100)
+            self.assertEqual(c.db.execute('SELECT bucket,upload FROM device_minutes').fetchall(), [(BASE,8192)])
+            c.db.commit()
+            c.add_stats(dict(event, flow=dict(event['flow'], digest='reuse')), BASE+98)
+            c.update_metadata(self.metadata('reuse', first_seen_at=(BASE+28)*1000))
+            self.assertEqual(c.upload, 8192)
+            self.assertEqual(c.lan_stats['identity_mismatch_upload'], 8192)
+            c.update_metadata(self.metadata(first_seen_at=(BASE+110)*1000))
+            event['flow'].update(total_bytes=8192, last_seen_at=(BASE+160)*1000)
+            c.add_stats(event, BASE+190)
+            self.assertEqual(c.lan_stats['time_uncertain_bytes'], 8192)
+            self.assertEqual(c.upload, 16384)
+
+    def test_lan_rollback_releases_counter_and_overlap_does_not_inflate(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            event = self.event()
+            event['flow'].update(total_bytes=300, last_seen_at=(BASE+9)*1000)
+            c.add_stats(event, BASE+10)
+            c.db.rollback()
+            c.add_stats(event, BASE+11)
+            self.assertEqual((c.upload,c.download), (100,200))
+            event['flow']['total_bytes'] = 350
+            c.add_stats(event, BASE+13)
+            self.assertEqual(c.lan_stats['overlapping_events_upload'],100)
+            self.assertEqual(c.db.execute('SELECT SUM(upload), SUM(download) FROM hourly').fetchone(),(100,200))
+
+    def test_delayed_snat_restores_full_delta_and_is_scoped(self):
+        with self.collector() as c:
+            c.accounting.tunnels = {'tun42': ('tun', 42)}
+            c.accounting.tunnel_route = lambda iface, addr, peer: 'tun42' if peer == '192.168.88.8' else None
+            c.update_metadata(self.metadata(local_mac='aa:aa:aa:aa:aa:aa', other_mac=MAC, ip_protocol=17,
+                local_ip='10.1.1.1', other_ip='10.1.1.2', local_port=9001, other_port=8000, other_type='local'))
+            for n in range(0,61,3):
+                c.minutes.heartbeat(BASE+n,True)
+            c.add_stats(self.event(upload=65536,download=0),BASE+5)
+            c.minutes.flush(BASE+60)
+            def row(dev):
+                return minute.query_series(c.db, BASE, BASE+59, dev)['timeline'][0]
+            self.assertEqual(row(MAC)['issue'], 'waiting')
+            self.assertEqual(row('unrelated')['coverage'], 'complete')
+            c.proxy.observe_event(17,(('192.168.88.8','10.1.1.2','9000','8000'),
+                                     ('10.1.1.2','10.1.1.1','8000','9001')))
+            c.add_stats(self.event(upload=32768,download=0),BASE+40)
+            c.minutes.flush(BASE+60)
+            self.assertEqual((c.upload,c.download,c.tunnel_wait_count), (0,98304,0))
+            self.assertEqual(row(MAC)['coverage'], 'complete')
+            self.assertEqual(row(MAC)['download'],98304)
+            self.assertEqual(c.lan_stats['tunnel_recovered_download'],98304)
+
+    def test_route_timeout_does_not_blame_other_devices(self):
+        with self.collector() as c:
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.accounting.tunnel_route = lambda *args: None
+            c.update_metadata(self.metadata(other_mac='aa:aa:aa:aa:aa:aa',ip_protocol=17,other_type='local'))
+            for n in range(0,61,3):
+                c.minutes.heartbeat(BASE+n,True)
+            c.add_stats(self.event(),BASE+5)
+            c.retry_tunnels(float('inf'))
+            c.minutes.flush(BASE+60)
+            self.assertEqual(c.lan_stats['tunnel_unresolved_upload'],100)
+            self.assertEqual(minute.query_series(c.db, BASE, BASE+59, MAC)['timeline'][0]['issue'],'device')
+            self.assertEqual(minute.query_series(c.db, BASE, BASE+59,'other')['timeline'][0]['coverage'],'complete')
+
+    def test_router_listener_is_excluded_only_after_local_delivery_check(self):
+        with self.collector() as c:
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.proxy._apply_sockets('udp 0 0 0.0.0.0:53 0.0.0.0:* 42/dnsmasq')
+            c.proxy.owners_updated = time.monotonic()
+            c.update_metadata(self.metadata(local_mac='aa:aa:aa:aa:aa:aa', other_mac=MAC, ip_protocol=17,
+                local_ip='10.1.1.1', other_ip='10.1.1.2', local_port=53, other_port=8000, other_type='local'))
+            with patch('netify_accounting.forward_ifindex',return_value=0):
+                c.add_stats(self.event(),BASE+5)
+            self.assertEqual(c.minutes.counters['local_service_events'],1)
+            self.assertEqual(c.tunnel_wait_count,0)
+            c.accounting.route_cache.clear()
+            with patch('netify_accounting.forward_ifindex',return_value=None):
+                c.add_stats(self.event(),BASE+8)
+            self.assertEqual(c.tunnel_wait_count,1)
+
     def test_pending_unknown_traffic_is_not_displayed_as_complete_zero(self):
         with self.collector() as instance:
             instance.minutes.heartbeat(BASE, True)
@@ -301,9 +420,125 @@ class CollectorMinuteTests(unittest.TestCase):
             instance.minutes.flush(BASE + 60)
             row = minute.query_series(instance.db, BASE, BASE + 59)['timeline'][0]
             self.assertEqual((row['coverage'], row['upload']), ('missing', None))
-            instance.discard_pending(instance.pop_pending(next(iter(instance.pending_stats))))
+            instance.discard_pending(instance.pop_pending(next(iter(instance.pending_stats))), 'metadata_timeout')
             instance.minutes.flush(BASE + 61)
             self.assertEqual(instance.minutes.counters['unattributed_events'], 1)
+
+    def test_last_replay_restores_complete_minute_for_active_and_idle_devices(self):
+        with self.collector() as instance:
+            for second in range(0, 61, 3):
+                instance.minutes.heartbeat(BASE + second, True)
+            for digest in ('one', 'two'):
+                instance.add_stats(self.event(digest), received_at=BASE + 10)
+            def row(device):
+                return minute.query_series(instance.db, BASE, BASE + 60, device)['timeline'][0]
+            def flush():
+                instance.minutes.flush(BASE + 65)
+                instance.db.commit()
+            idle = '02:00:00:00:00:01'
+            flush()
+            self.assertEqual(row(idle)['coverage'], 'missing')
+            instance.update_metadata(self.metadata('one'))
+            flush()
+            self.assertEqual((row(MAC)['coverage'], row(MAC)['upload']), ('partial', 100))
+            self.assertEqual(row(idle)['coverage'], 'missing')
+            instance.update_metadata(self.metadata('two'))
+            flush()
+            self.assertEqual((row(MAC)['coverage'], row(MAC)['upload'], row(MAC)['download']), ('complete', 200, 400))
+            self.assertEqual((row(idle)['coverage'], row(idle)['upload']), ('complete', 0))
+            self.assertEqual((instance.recovered_stats, instance.unattributed_upload), (2, 0))
+            self.assertFalse(instance.minutes.waiting_by_minute)
+
+    def test_capacity_loss_remains_after_other_replay_and_zero_byte_end_marker(self):
+        with self.collector() as instance, patch.object(collector, 'PENDING_LIMIT', 2):
+            for second in range(0, 61, 3):
+                instance.minutes.heartbeat(BASE+second, True)
+            instance.add_stats(self.event('one', 11, 19), received_at=BASE + 5)
+            end = dict(self.event('one', 0, 0), type='flow_purge')
+            instance.add_stats(end, received_at=BASE + 5)
+            instance.add_stats(self.event('two'), received_at=BASE + 10)
+            instance.update_metadata(self.metadata('two'))
+            instance.recover_metadata()
+            instance.minutes.flush(BASE + 65)
+            self.assertEqual(instance.minutes.counters['metadata_capacity'], 1)
+            self.assertEqual(instance.minutes.counters['unattributed_events'], 1)
+            self.assertEqual((instance.unattributed_upload, instance.unattributed_download), (11, 19))
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage WHERE bucket=?', (BASE,)).fetchone(), (minute.UNATTRIBUTED,))
+            self.assertEqual(minute.query_series(instance.db, BASE, BASE+59)['timeline'][0]['issue'], 'unattributed')
+            self.assertFalse(instance.minutes.waiting_by_minute)
+
+    def test_timeout_keeps_gap_if_another_flow_in_the_minute_is_excluded(self):
+        with self.collector() as instance:
+            with patch.object(collector.time, 'time', return_value=BASE), patch.object(collector.time, 'monotonic', return_value=0):
+                instance.add_stats(self.event('old', 3, 4), received_at=BASE)
+                instance.add_stats(self.event('excluded'), received_at=BASE)
+                instance.minutes.flush(BASE)
+                instance.db.commit()
+                instance.update_metadata(self.metadata('excluded', local_mac='aa:aa:aa:aa:aa:aa'))
+            with patch.object(collector.time, 'monotonic', return_value=collector.PENDING_TTL + 1):
+                instance.recover_metadata()
+            instance.minutes.flush(BASE + 65)
+            self.assertEqual(instance.minutes.counters['metadata_excluded'], 1)
+            self.assertEqual(instance.minutes.counters['metadata_timeout'], 1)
+            self.assertEqual(instance.minutes.counters['metadata_timeout_download'], 4)
+            self.assertEqual((instance.unattributed_upload, instance.unattributed_download), (3, 4))
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage').fetchall(), [(minute.UNATTRIBUTED,)])
+
+    def test_zero_byte_end_marker_does_not_harm_another_minute(self):
+        with self.collector() as instance:
+            instance.add_stats(self.event(), received_at=BASE + 59)
+            instance.add_stats(dict(self.event(upload=0, download=0), type='flow_purge'), received_at=BASE + 61)
+            for second in range(60, 121, 3):
+                instance.minutes.heartbeat(BASE + second, True)
+            while instance.pending_stats:
+                instance.discard_pending(instance.pop_pending(next(iter(instance.pending_stats))), 'metadata_shutdown')
+            instance.minutes.flush(BASE + 121)
+            self.assertEqual(instance.minutes.counters['metadata_shutdown'], 1)
+            second_minute = minute.query_series(instance.db, BASE + 60, BASE + 120)['timeline'][0]
+            self.assertEqual((second_minute['coverage'], second_minute['upload']), ('complete', 0))
+
+    def test_replay_does_not_clear_independent_chart_fault_in_same_minute(self):
+        with self.collector() as instance:
+            instance.minutes.note_gap(BASE, 'invalid_messages')
+            instance.add_stats(self.event(), received_at=BASE)
+            instance.minutes.flush(BASE)
+            instance.db.commit()
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage').fetchone(), (3,))
+            instance.update_metadata(self.metadata())
+            instance.minutes.flush(BASE + 1)
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage').fetchone(), (1,))
+
+    def test_reused_flow_after_queued_purge_waits_for_new_device_metadata(self):
+        with self.collector() as instance:
+            instance.add_stats(self.event('one', 7, 9), received_at=BASE)
+            instance.add_stats(dict(self.event('one', 0, 0), type='flow_purge'), received_at=BASE)
+            instance.add_stats(self.event('one', 13, 15), received_at=BASE + 1)
+            instance.update_metadata(self.metadata())
+            self.assertEqual((instance.recovered_stats, len(instance.pending_stats)), (1, 1))
+            instance.update_metadata(self.metadata(local_mac='02:00:00:00:00:01'))
+            instance.minutes.flush(BASE + 5)
+            first = minute.query_series(instance.db, BASE, BASE + 5, MAC)['timeline'][0]
+            other = minute.query_series(instance.db, BASE, BASE + 5, '02:00:00:00:00:01')['timeline'][0]
+            self.assertEqual((first['upload'], other['upload'], instance.recovered_stats), (7, 13, 2))
+
+    def test_restart_and_rolled_back_replay_keep_unresolved_minute_incomplete(self):
+        with self.collector() as instance:
+            instance.add_stats(self.event(), received_at=BASE)
+            instance.minutes.flush(BASE)
+            instance.db.commit()
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage').fetchone(), (2,))
+            instance.update_metadata(self.metadata())
+            instance.minutes.flush(BASE + 3)
+            instance.db.rollback()
+            instance.minutes.flush(BASE + 6)
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage').fetchone(), (1,))
+            self.assertEqual(instance.db.execute('SELECT COUNT(*) FROM device_minutes').fetchone(), (0,))
+            instance.add_stats(self.event('unknown'), received_at=BASE + 60)
+            instance.minutes.flush(BASE + 60)
+            instance.db.commit()
+            restarted = minute.MinuteSeries(instance.db)
+            restarted.flush(BASE + 61)
+            self.assertEqual(instance.db.execute('SELECT fault FROM minute_coverage ORDER BY bucket').fetchall(), [(1,), (1,)])
 
     def test_late_redirect_removes_original_minute_upload_without_recounting(self):
         line = ('ipv4 2 tcp 6 100 src=10.1.1.2 dst=203.0.113.4 sport=12345 dport=443 '

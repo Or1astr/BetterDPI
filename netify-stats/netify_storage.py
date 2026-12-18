@@ -8,6 +8,7 @@ import fcntl
 import re
 import hashlib
 from collections import OrderedDict
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 CONFIG_PATH = '/etc/netify-stats.json'
@@ -17,6 +18,31 @@ VACUUM_PAGES_PER_TICK = 128
 MAINTENANCE_BUDGET_SECONDS = .05
 DETAIL_RETENTION_SECONDS = 7*24*3600
 ARCHIVE_BATCH_SIZE = 256
+CAPACITY_INTERVAL = 30
+ARCHIVE_INTERVAL = 60
+CHECKPOINT_INTERVAL = 60
+GC_SCAN_ROWS = 512
+
+# Store the path once per protocol/interface pair in the existing dictionary.
+# This keeps the original device, native application, host, and minute ledger.
+_ROUTE_TAG = '\x1ftunnel/'
+
+
+def stored_protocol(protocol, tunnel):
+    protocol = protocol.replace('\x1f', '')
+    return _ROUTE_TAG + tunnel + '\x1f' + protocol if tunnel else protocol
+
+
+def protocol_path(value):
+    if isinstance(value, str) and value.startswith(_ROUTE_TAG):
+        link, sep, protocol = value[len(_ROUTE_TAG):].partition('\x1f')
+        if sep and re.fullmatch(r'[a-zA-Z0-9_.:-]{1,64}', link):
+            return protocol, link
+    return value, None
+
+
+class ArchiveRulesError(ValueError):
+    """Old detail cannot be classified for archiving."""
 
 
 def read_settings_snapshot():
@@ -31,6 +57,28 @@ def read_settings_snapshot():
         result['config_error'] = result['storage_error'] = str(exc)
         return result
     return settings_snapshot(values)
+
+
+class CollectorSettings:
+    """One validated snapshot per config revision for both periodic consumers."""
+    def __init__(self):
+        self.revision = None
+        self.snapshot = None
+
+    def read(self):
+        try:
+            info = os.stat(CONFIG_PATH)
+            revision = (CONFIG_PATH, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        except FileNotFoundError:
+            revision = (CONFIG_PATH, None)
+        except OSError:
+            # Do not retain an earlier limit across an unreadable replacement.
+            self.revision = None
+            return read_settings_snapshot()
+        if revision != self.revision:
+            self.snapshot = read_settings_snapshot()
+            self.revision = revision if not self.snapshot['config_error'] else None
+        return self.snapshot
 
 
 def settings_snapshot(values):
@@ -175,6 +223,44 @@ def _host_key(value):
     return hashlib.blake2b(value.encode('utf-8'), digest_size=8).digest()
 
 
+def _label_references(db):
+    """Count retained rows per label pair, not bytes or individual flow events.
+
+    Two extra indexes on hourly_data would each copy its five-column primary
+    key for every row. The small pair table is shared by the view and writer.
+    """
+    if db.execute("""SELECT COUNT(*) FROM sqlite_master
+                     WHERE (type='table' AND name='hourly_label_refs')
+                        OR (type='trigger' AND tbl_name='hourly_data'
+                            AND name IN ('label_insert','label_delete','label_change'))""").fetchone()[0] == 4:
+        db.execute('CREATE INDEX IF NOT EXISTS label_refs_protocol ON hourly_label_refs(protocol_id)')
+        return
+    add = '''INSERT INTO hourly_label_refs VALUES (NEW.app_id, NEW.protocol_id, 1)
+             ON CONFLICT(app_id,protocol_id) DO UPDATE SET refs=refs+1;'''
+    remove = '''UPDATE hourly_label_refs SET refs=refs-1
+                WHERE app_id=OLD.app_id AND protocol_id=OLD.protocol_id;
+                DELETE FROM hourly_label_refs WHERE app_id=OLD.app_id
+                AND protocol_id=OLD.protocol_id AND refs=0;'''
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        for name in ('label_insert', 'label_delete', 'label_change'):
+            db.execute('DROP TRIGGER IF EXISTS ' + name)
+        db.execute('''CREATE TABLE IF NOT EXISTS hourly_label_refs (
+            app_id INTEGER NOT NULL, protocol_id INTEGER NOT NULL, refs INTEGER NOT NULL CHECK(refs>=0),
+            PRIMARY KEY(app_id,protocol_id)) WITHOUT ROWID''')
+        db.execute('DELETE FROM hourly_label_refs')
+        # Backfill once, without sorting all retained rows in a temp B-tree.
+        db.execute('''INSERT INTO hourly_label_refs SELECT app_id,protocol_id,1
+                      FROM hourly_data WHERE true ON CONFLICT(app_id,protocol_id)
+                      DO UPDATE SET refs=refs+1''')
+        db.execute('CREATE INDEX IF NOT EXISTS label_refs_protocol ON hourly_label_refs(protocol_id)')
+        db.execute(f'CREATE TRIGGER label_insert AFTER INSERT ON hourly_data BEGIN {add} END')
+        db.execute(f'CREATE TRIGGER label_delete AFTER DELETE ON hourly_data BEGIN {remove} END')
+        db.execute(f'''CREATE TRIGGER label_change AFTER UPDATE OF app_id,protocol_id ON hourly_data
+                       WHEN OLD.app_id!=NEW.app_id OR OLD.protocol_id!=NEW.protocol_id
+                       BEGIN {remove} {add} END''')
+
+
 def compact_schema(db):
     # All repeated strings, including hosts, live in dictionaries. The integer
     # primary key keeps both the main table and secondary indexes compact.
@@ -247,10 +333,10 @@ def compact_schema(db):
                     upload=upload+excluded.upload, download=download+excluded.download, flows=flows+excluded.flows;
                 END''')
             db.execute('PRAGMA user_version=3')
-    # These high-cardinality dimensions need indexes for both device filtering
-    # and parent-row FK checks during GC. App/protocol dictionaries stay small.
+    # High-cardinality foreign keys need point lookups during deletion.
     db.execute('CREATE INDEX IF NOT EXISTS hourly_device_bucket ON hourly_data(device_id,bucket)')
     db.execute('CREATE INDEX IF NOT EXISTS hourly_host ON hourly_data(host_id)')
+    _label_references(db)
     # Cumulative history has no host or hourly key. Keep the resolved app ID,
     # so deleting domain evidence never turns a recognized app into Unknown.
     db.execute('''CREATE TABLE IF NOT EXISTS traffic_archive (
@@ -260,6 +346,7 @@ def compact_schema(db):
         first_bucket INTEGER NOT NULL,last_bucket INTEGER NOT NULL,
         PRIMARY KEY(device_id,application,protocol_id)) WITHOUT ROWID''')
     db.execute('CREATE INDEX IF NOT EXISTS archive_oldest ON traffic_archive(last_bucket)')
+    db.execute('CREATE INDEX IF NOT EXISTS archive_protocol ON traffic_archive(protocol_id)')
     db.execute('''CREATE TABLE IF NOT EXISTS interface_archive (
         name TEXT PRIMARY KEY,download INTEGER NOT NULL,upload INTEGER NOT NULL,
         since INTEGER NOT NULL,until INTEGER NOT NULL,resets INTEGER NOT NULL,
@@ -284,7 +371,7 @@ def record_hourly(db, values):
 
 
 class HourlyWriter:
-    """Bounded writer-local dimension IDs; clear after every retention/GC tick."""
+    """Bounded writer-local IDs, invalidated on dictionary deletion or rollback."""
     def __init__(self, db, maxsize=1024):
         self.db = db
         self.maxsize = maxsize
@@ -293,9 +380,10 @@ class HourlyWriter:
     def clear_cache(self):
         self.cache.clear()
 
-    def write(self, values):
+    def write(self, values, *, in_savepoint=False):
+        """Reuse the collector's per-event rollback boundary when supplied."""
         try:
-            return self._write(values)
+            return self._write(values, in_savepoint)
         except Exception:
             # SQLite aborts the failed statement; errors such as SQLITE_FULL
             # may roll back the transaction too. Never retain IDs from an
@@ -304,16 +392,17 @@ class HourlyWriter:
             self.clear_cache()
             raise
 
-    def _write(self, values):
+    def _write(self, values, in_savepoint):
         # Hold the writer transaction before SELECT/INSERT pairs: the compact
         # host lookup is deliberately nonunique because collisions are valid.
         if not self.db.in_transaction:
             self.db.execute('BEGIN IMMEDIATE')
+            in_savepoint = False
         created = False
 
         def before_insert():
             nonlocal created
-            if not created:
+            if not created and not in_savepoint:
                 self.db.execute('SAVEPOINT hourly_dimensions')
                 created = True
 
@@ -392,30 +481,59 @@ def correct_hourly(db, row, upload=0, flows=0):
     return bool(changed)
 
 
-def prune_dimensions(db, limit=GC_BATCH_SIZE, deadline=None):
-    """Bound dictionary cleanup alongside the compact device/host FK indexes.
+_DIMENSIONS = (('traffic_devices', 'device_id'), ('traffic_apps', 'app_id'),
+               ('traffic_protocols', 'protocol_id'), ('traffic_hosts', 'host_id'))
 
-    The time budget is checked between statements: an individual SQLite scan
-    may take longer. Foreign-key enforcement stays enabled throughout cleanup.
-    """
+
+def _unreferenced(table, column):
+    children = 'hourly_label_refs' if column in ('app_id', 'protocol_id') else 'hourly_data'
+    test = f'NOT EXISTS (SELECT 1 FROM {children} WHERE {column}={table}.id)'
+    if column in ('device_id', 'protocol_id'):
+        test += f' AND NOT EXISTS (SELECT 1 FROM traffic_archive WHERE {column}={table}.id)'
+    return test
+
+
+def _reclaim(db, table, column, ids):
+    """During archive moves the exact parent IDs are already known."""
+    if not ids:
+        return 0
+    sql = f'DELETE FROM {table} WHERE id=? AND {_unreferenced(table, column)}'
+    return db.executemany(sql, ((identity,) for identity in ids)).rowcount
+
+
+@dataclass
+class DimensionSweep:
+    table_index: int = 0
+    last_id: int = 0
+
+    @property
+    def complete(self):
+        return self.table_index == len(_DIMENSIONS)
+
+
+def prune_dimensions(db, limit=GC_BATCH_SIZE, deadline=None, *, progress=None):
+    """Scan a bounded page at a time, resuming after the last inspected ID."""
+    resumable = progress is not None
+    if progress is None:
+        progress = DimensionSweep()
     removed = 0
-    for table, column in (('traffic_devices','device_id'),('traffic_apps','app_id'),
-                          ('traffic_protocols','protocol_id'),('traffic_hosts','host_id')):
-        if removed >= limit or (removed and deadline is not None and time.monotonic() >= deadline):
-            return {'removed': removed, 'complete': False}
-        references = 'SELECT %s FROM hourly_data' % column
-        if column in ('device_id', 'protocol_id'):
-            references += ' UNION SELECT %s FROM traffic_archive' % column
-        candidates = db.execute('SELECT id FROM %s WHERE id NOT IN (%s) LIMIT ?' %
-                                (table, references), (limit-removed+1,)).fetchall()
-        for (identity,) in candidates:
-            # Always permit one deletion: even a slow candidate scan must
-            # make forward progress rather than repeat forever each tick.
-            if removed >= limit or (removed and deadline is not None and time.monotonic() >= deadline):
-                return {'removed': removed, 'complete': False}
-            db.execute('DELETE FROM %s WHERE id=?' % table, (identity,))
-            removed += 1
-    return {'removed': removed, 'complete': True}
+    while not progress.complete and removed < limit:
+        table, column = _DIMENSIONS[progress.table_index]
+        rows = db.execute(f'SELECT id, {_unreferenced(table, column)} FROM {table} '
+                          'WHERE id>? ORDER BY id LIMIT ?', (progress.last_id, GC_SCAN_ROWS)).fetchall()
+        for identity, unused in rows:
+            if unused:
+                if removed >= limit or (removed and deadline is not None and time.monotonic() >= deadline):
+                    return {'removed': removed, 'complete': False}
+                db.execute(f'DELETE FROM {table} WHERE id=?', (identity,))
+                removed += 1
+            progress.last_id = identity
+        if len(rows) < GC_SCAN_ROWS:
+            progress.table_index += 1
+            progress.last_id = 0
+        if (resumable or removed) and deadline is not None and time.monotonic() >= deadline:
+            break
+    return {'removed': removed, 'complete': progress.complete}
 
 
 class StoragePolicy:
@@ -428,10 +546,16 @@ class StoragePolicy:
         self.last_checkpoint = float('-inf')
         self.limit = 0
         self._pruned_buckets = set()
+        self.dimension_generation = 0
+        self._sweep = DimensionSweep()
+        self._sizes = None
+        self.last_capacity_check = float('-inf')
+        self._checkpoint_changes = None
         # Revisit orphan dimensions after restart too, including leftovers
         # from an interrupted cleanup that already fell below the size cap.
         self.cleanup_pending = True
         self.archive_pending = True
+        self.archive_error = ''
         self.last_archive_check = float('-inf')
         self._archive_classifier = None
 
@@ -459,6 +583,26 @@ class StoragePolicy:
             del self._archive_classifier._classify_domain
             self._archive_classifier = None
 
+    def tick(self, now, settings):
+        """The collector calls this after committing its three-second batch."""
+        limit = settings['max_storage_mib']
+        if limit is None:
+            self.error = settings['storage_error']
+            return
+        pressure = limit and self._sizes and self._sizes['used_bytes'] >= limit*MIB*0.9
+        if (self.cleanup_pending or pressure or limit != self.limit or self.error
+                or now - self.last_capacity_check >= CAPACITY_INTERVAL
+                or self._archive_due(now) or self._checkpoint_due(now)):
+            self.maintain(limit=limit)
+
+    def _archive_due(self, now):
+        return ((self.archive_pending and not self.archive_error)
+                or now - self.last_archive_check >= ARCHIVE_INTERVAL)
+
+    def _checkpoint_due(self, now):
+        return (self.db.total_changes != self._checkpoint_changes
+                and now - self.last_checkpoint >= CHECKPOINT_INTERVAL)
+
     def archive(self, now=None):
         """Move a bounded batch atomically; a crash cannot double-count bytes.
 
@@ -468,22 +612,30 @@ class StoragePolicy:
         """
         now = int(time.time()) if now is None else now
         cutoff = now//3600*3600 - DETAIL_RETENTION_SECONDS
-        if self.archive_guard is not None:
-            protected = self.archive_guard()
-            if protected is not None:
-                cutoff = min(cutoff, protected)
+        protected = self.archive_guard() if self.archive_guard else None
+        predicate = 'bucket<?'
+        bounds = (cutoff,)
+        if isinstance(protected, int):
+            # Legacy callers supplied a scalar lower bound on mutable history.
+            bounds = (min(cutoff, protected),)
+        elif protected:
+            hours = tuple(hour for hour in protected if hour < cutoff)
+            if hours:
+                predicate += ' AND bucket NOT IN (' + ','.join('?' for _ in hours) + ')'
+                bounds += hours
         deadline = time.monotonic() + MAINTENANCE_BUDGET_SECONDS
         buckets = set()
+        apps, hosts = set(), set()
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            rows = self.db.execute('''SELECT h.bucket,h.device_id,h.app_id,h.protocol_id,h.host_id,
+            rows = self.db.execute(f'''SELECT h.bucket,h.device_id,h.app_id,h.protocol_id,h.host_id,
                 h.upload,h.download,h.flows,a.value,p.value,n.value
-                FROM (SELECT * FROM hourly_data WHERE bucket<? ORDER BY
+                FROM (SELECT * FROM hourly_data WHERE {predicate} ORDER BY
                     bucket,device_id,app_id,protocol_id,host_id LIMIT ?) h
                 JOIN traffic_apps a ON a.id=h.app_id
                 JOIN traffic_protocols p ON p.id=h.protocol_id
                 JOIN traffic_hosts n ON n.id=h.host_id''',
-                (cutoff, ARCHIVE_BATCH_SIZE)).fetchall()
+                (*bounds, ARCHIVE_BATCH_SIZE)).fetchall()
             if rows and self._archive_classifier is None:
                 from netify_classify import Classifier
                 self._archive_classifier = Classifier()
@@ -493,10 +645,10 @@ class StoragePolicy:
             classifier = self._archive_classifier
             if rows and classifier.error:
                 self.release_archive_classifier()  # Retry after the rules file is repaired.
-                raise ValueError('History compaction requires readable classification rules: ' + classifier.error)
+                raise ArchiveRulesError('History compaction requires readable classification rules: ' + classifier.error)
             processed = 0
             for bucket, device, native, protocol, host, up, down, flows, app, proto, domain in rows:
-                resolved = classifier.classify(app, domain, proto)
+                resolved = classifier.classify(app, domain, protocol_path(proto)[0])
                 if resolved.startswith('domain:'):
                     resolved = 'archive:domain'
                 self.db.execute('''INSERT INTO traffic_archive VALUES (?,?,?,?,?,?,?,?)
@@ -509,6 +661,8 @@ class StoragePolicy:
                     AND app_id=? AND protocol_id=? AND host_id=?''',
                     (bucket,device,native,protocol,host))
                 buckets.add(bucket)
+                apps.add(native)
+                hosts.add(host)
                 processed += 1
                 # Domain samples are deliberately not retained in the archive.
                 classifier.app_sources.clear()
@@ -516,6 +670,10 @@ class StoragePolicy:
                 classifier.evidence_truncated.clear()
                 if time.monotonic() >= deadline:
                     break
+            # The archive keeps device and protocol IDs. Only these two sets
+            # of IDs can lose their last reference when moving LAN rows.
+            reclaimed = _reclaim(self.db, 'traffic_apps', 'app_id', apps)
+            reclaimed += _reclaim(self.db, 'traffic_hosts', 'host_id', hosts)
             # Interface counters are independent from DPI counters. Bound these
             # too, and never reset the live interface sampling baseline.
             interfaces = self.db.execute('''SELECT * FROM interface_hourly
@@ -551,11 +709,18 @@ class StoragePolicy:
                     break
             complete = {bucket for bucket in buckets if not self.db.execute(
                 'SELECT 1 FROM hourly_data WHERE bucket=? LIMIT 1', (bucket,)).fetchone()}
-            pending = any(self.db.execute('SELECT 1 FROM '+table+' WHERE bucket<? LIMIT 1',
-                                         (cutoff,)).fetchone()
-                          for table in ('hourly_data','interface_hourly','wan_hourly'))
+            if complete:
+                from netify_minute import prune_hour_rows
+                prune_hour_rows(self.db, complete)
+            pending = bool(self.db.execute(f'SELECT 1 FROM hourly_data WHERE {predicate} LIMIT 1',
+                                           bounds).fetchone())
+            pending |= any(self.db.execute('SELECT 1 FROM '+table+' WHERE bucket<? LIMIT 1',
+                                          (cutoff,)).fetchone()
+                           for table in ('interface_hourly','wan_hourly'))
         # Publish only after the transaction committed successfully.
         self._pruned_buckets.update(complete)
+        if reclaimed:
+            self.dimension_generation += 1
         self.archive_pending = pending
         self.last_archive_check = time.monotonic()
         if buckets:
@@ -564,40 +729,55 @@ class StoragePolicy:
             self.release_archive_classifier()
         return processed
 
-    def maintain(self):
+    def maintain(self, *, limit=None):
         try:
-            self.limit = read_limit()
-            self.db.commit()
-            if self.archive_pending or time.monotonic()-self.last_archive_check >= 60:
-                self.archive()
-            used = footprint(self.path)['used_bytes']
+            self.limit = read_limit() if limit is None else validate_limit(limit)
+            if self.db.in_transaction:
+                self.db.commit()
+            now = time.monotonic()
+            if self._archive_due(now):
+                try:
+                    self.archive()
+                    self.archive_error = ''
+                except ArchiveRulesError as exc:
+                    # The archive transaction rolled back. Preserve raw history
+                    # below the configured cap and keep independent GC available.
+                    self.archive_error = str(exc)
+                    self.archive_pending = True
+                    self.last_archive_check = time.monotonic()
+            self._sizes = footprint(self.path)
+            self.last_capacity_check = now
+            used = self._sizes['used_bytes']
             over = self.limit and used > self.limit*MIB
-            if not over and not self.cleanup_pending and time.monotonic()-self.last_checkpoint < 60:
-                self.error = ''
-                return
             # A long-lived reader can pin WAL pages. Never delete extra history
             # merely because those log bytes cannot be reclaimed yet.
-            self.db.commit()
-            busy = self.checkpoint()
-            if busy:
-                self.error = 'Storage cleanup is waiting for active queries to finish.'
-                return
-            self.last_checkpoint = time.monotonic()
-            over = bool(self.limit and footprint(self.path)['used_bytes'] > self.limit*MIB)
+            if over or self._checkpoint_due(now):
+                if self.checkpoint():
+                    self.error = 'Storage cleanup is waiting for active queries to finish.'
+                    return
+                self.last_checkpoint = time.monotonic()
+                self._checkpoint_changes = self.db.total_changes
+                self._sizes = footprint(self.path)
+                over = bool(self.limit and self._sizes['used_bytes'] > self.limit*MIB)
             if over or self.cleanup_pending:
                 deadline = time.monotonic() + MAINTENANCE_BUDGET_SECONDS
-                garbage = prune_dimensions(self.db, deadline=deadline)
+                # Progress belongs to this transaction. A rollback must revisit
+                # the same IDs, including rows deleted before a failed commit.
+                sweep = replace(self._sweep)
+                self.db.execute('BEGIN IMMEDIATE')
+                garbage = prune_dimensions(self.db, deadline=deadline, progress=sweep)
                 dimensions_removed = garbage['removed']
                 target = int(self.limit*MIB*0.85) - 32768
                 page_size = self.db.execute('PRAGMA page_size').fetchone()[0]
                 removed = 0
                 removed_buckets = set()
+                evicted_archive = False
                 # Bound synchronous reclamation work; large reductions continue
                 # on subsequent maintenance ticks after dictionary GC.
                 for _ in range(16):
                     # Reclaim orphan dimensions first; their still-occupied
                     # pages must not cause unnecessary deletion of history.
-                    if self.archive_pending or not over or not garbage['complete'] or (removed and time.monotonic() >= deadline):
+                    if (self.archive_pending and not self.archive_error) or not over or not garbage['complete'] or (removed and time.monotonic() >= deadline):
                         break
                     live = (self.db.execute('PRAGMA page_count').fetchone()[0] - self.db.execute('PRAGMA freelist_count').fetchone()[0])*page_size
                     if live <= target:
@@ -611,6 +791,7 @@ class StoragePolicy:
                     wan_oldest = self.db.execute('SELECT last_bucket,interface,category,evidence,device,protocol FROM wan_archive ORDER BY last_bucket LIMIT 1').fetchone()
                     if wan_oldest is not None and (archived is None or wan_oldest[0] <= archived[0]):
                         self.db.execute('DELETE FROM wan_archive WHERE interface=? AND category=? AND evidence=? AND device=? AND protocol=?', wan_oldest[1:])
+                        evicted_archive = True
                         if time.monotonic() >= deadline:
                             break
                         continue
@@ -619,16 +800,25 @@ class StoragePolicy:
                         if kind:
                             self.db.execute('DELETE FROM interface_archive WHERE name=?', (app,))
                         else:
+                            if dimensions_removed + 2 > GC_BATCH_SIZE:
+                                break
                             self.db.execute('DELETE FROM traffic_archive WHERE device_id=? AND application=? AND protocol_id=?',
                                             (identity,app,protocol))
-                        garbage = prune_dimensions(self.db, limit=GC_BATCH_SIZE-dimensions_removed, deadline=deadline)
-                        dimensions_removed += garbage['removed']
+                            dimensions_removed += _reclaim(self.db, 'traffic_devices', 'device_id', (identity,))
+                            dimensions_removed += _reclaim(self.db, 'traffic_protocols', 'protocol_id', (protocol,))
+                        evicted_archive = True
                         if time.monotonic() >= deadline:
                             break
                         continue
+                    # Recheck file pressure after vacuuming the last summaries
+                    # before moving on to the more valuable hourly details.
+                    if evicted_archive:
+                        break
                     oldest = self.db.execute('SELECT MIN(bucket) FROM (SELECT MIN(bucket) bucket FROM hourly_data UNION ALL SELECT MIN(bucket) FROM interface_hourly UNION ALL SELECT MIN(bucket) FROM wan_hourly)').fetchone()[0]
                     if oldest is None:
                         break
+                    from netify_minute import prune_hour_rows
+                    prune_hour_rows(self.db, (oldest,))
                     self.db.execute('DELETE FROM hourly_data WHERE bucket=?', (oldest,))
                     self.db.execute('DELETE FROM interface_hourly WHERE bucket=?', (oldest,))
                     self.db.execute('DELETE FROM wan_hourly WHERE bucket=?', (oldest,))
@@ -637,31 +827,40 @@ class StoragePolicy:
                     # Host dictionaries can occupy more space than the rows
                     # just removed. Finish reclaiming those orphan entries
                     # before deciding whether another hour really must go.
-                    garbage = prune_dimensions(self.db, limit=GC_BATCH_SIZE-dimensions_removed, deadline=deadline)
+                    sweep = DimensionSweep()
+                    garbage = prune_dimensions(self.db, limit=GC_BATCH_SIZE-dimensions_removed,
+                                               deadline=deadline, progress=sweep)
                     dimensions_removed += garbage['removed']
                 if removed or dimensions_removed:
                     # Dimensions were just pruned. Do not rejoin every retained
                     # traffic row merely to find the small set of active MACs.
                     self.db.execute('DELETE FROM device_latest WHERE mac NOT IN (SELECT mac FROM traffic_devices)')
-                self.db.execute('PRAGMA incremental_vacuum(%d)' % VACUUM_PAGES_PER_TICK).fetchall()
-                pending = not garbage['complete'] or self.db.execute('PRAGMA freelist_count').fetchone()[0] > 0
+                free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+                if free:
+                    self.db.execute('PRAGMA incremental_vacuum(%d)' % VACUUM_PAGES_PER_TICK).fetchall()
+                    free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
                 self.db.commit()
-                self.cleanup_pending = pending
+                self._sweep = sweep
+                self.cleanup_pending = not garbage['complete'] or free > 0
+                if dimensions_removed:
+                    self.dimension_generation += 1
                 if removed:
                     self.last_pruned = int(time.time())
                     self.pruned_hours += removed
                     self._pruned_buckets.update(removed_buckets)
-                self.checkpoint()
+                if over:
+                    self.checkpoint()
+                self._sizes = footprint(self.path)
             self.error = ''
-            if self.limit and footprint(self.path)['used_bytes'] > self.limit*MIB:
+            if self.limit and self._sizes['used_bytes'] > self.limit*MIB:
                 self.error = 'Storage cleanup is not finished; oldest hours will continue to be removed.'
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
             self.db.rollback()
             self.error = str(exc)
 
     def status(self):
-        return dict(footprint(self.path), max_storage_mib=self.limit,
+        return dict(self._sizes or footprint(self.path), max_storage_mib=self.limit,
                     last_pruned=self.last_pruned, pruned_hours=self.pruned_hours,
                     cleanup_pending=self.cleanup_pending, archive_pending=self.archive_pending,
                     detail_retention_seconds=DETAIL_RETENTION_SECONDS,
-                    error=self.error)
+                    error=' '.join(filter(None, (self.archive_error, self.error))))

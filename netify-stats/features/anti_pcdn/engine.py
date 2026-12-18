@@ -7,6 +7,7 @@ for a complete window rather than treating missing traffic as a measured zero.
 """
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import ipaddress
 import math
@@ -37,8 +38,16 @@ MAX_HOLDS = 512
 MAX_RECOVERY = 256
 MAX_COUNTER = (1 << 63) - 1
 _MAC = re.compile(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}')
-_VPN = frozenset(('wireguard', 'openvpn', 'ipsec', 'ipsecvpn', 'ike', 'isakmp',
-                  'esp', 'ah', 'pptp', 'l2tp', 'sstp', 'tailscale', 'zerotier'))
+_VPN = frozenset(('vpn', 'wireguard', 'openvpn', 'ipsec', 'ipsecvpn', 'ipsecike', 'ipsecesp', 'ipsecah',
+                  'ike', 'ikev1', 'ikev2', 'isakmp', 'esp', 'ah', 'pptp', 'l2tp', 'sstp', 'tailscale', 'zerotier'))
+_PROXY = frozenset(('httpproxy', 'httpconnect', 'socks', 'socks4', 'socks4a', 'socks5', 'shadowsocks'))
+_REALTIME = frozenset(('rtp', 'rtcp', 'srtp', 'srtcp', 'rtprtcp', 'rtsp', 'rtmp', 'rtmps',
+                       'sip', 'sips', 'siptls', 'h323', 'webrtc', 'dtlssrtp', 'stun', 'turn',
+                       'facetime', 'applefacetime', 'zoom', 'zoomus', 'googlemeet',
+                       'microsoftteams', 'webex', 'tencentmeeting', 'voip', 'webrtcaudio',
+                       'webrtcvideo', 'rtpaudio', 'rtpvideo', 'rtpsrtp', 'rtmpt', 'rtpavp',
+                       'hls', 'httplivestreaming', 'mpegdash', 'dashvideo', 'livekit'))
+MAX_PEER_GUARDS = 512
 _GENERIC = frozenset(('', 'unknown', 'unclassified', 'tcp', 'udp'))
 
 
@@ -46,12 +55,45 @@ def _integer(value, minimum=0, maximum=MAX_COUNTER):
     return type(value) is int and minimum <= value <= maximum
 
 
+@lru_cache(maxsize=2048)
 def _identifier(parts):
     return hashlib.sha256(repr(parts).encode('utf-8')).hexdigest()[:24]
 
 
 def _protocol_key(value):
     return re.sub(r'[^a-z0-9]', '', value.casefold())
+
+
+def transport_guard(raw):
+    if raw.get('proxy') is True or raw.get('attribution') in ('proxy', 'tunnel', 'redirect'):
+        return 'unsupported_proxy'
+    if raw.get('shared_transport') is True:
+        return 'shared_transport'
+    for name in ('detected_protocol_name', 'detected_application_name'):
+        value = raw.get(name)
+        if not isinstance(value, str) or len(value) > 128:
+            continue
+        label = _protocol_key(value.strip().casefold().removeprefix('netify.'))
+        if label in _VPN or label in _REALTIME:
+            return 'protected_transport'
+        if label in _PROXY:
+            return 'unsupported_proxy'
+    return None
+
+
+def remote_endpoint(raw):
+    if raw.get('other_type') != 'remote' or not isinstance(raw.get('other_ip'), str):
+        return None
+    proto, port = raw.get('ip_protocol'), raw.get('other_port')
+    if type(proto) is not int or proto not in (6, 17) or not _integer(port, 1, 65535):
+        return None
+    try:
+        peer = ipaddress.ip_address(raw.get('other_ip'))
+    except ValueError:
+        return None
+    if peer.is_global and not peer.is_multicast:
+        return proto, str(peer), port
+    return None
 
 
 @dataclass
@@ -123,6 +165,7 @@ class Engine:
         self.missing = {}
         self.ignored = {}
         self.holds = {}
+        self.peer_guards = {}
         self._sample_count = 0
         self.counters = Counter()
         self.last_gap = ''
@@ -268,6 +311,7 @@ class Engine:
 
     def _sweep(self, now):
         self._last_sweep = now
+        self.peer_guards = {k: v for k, v in self.peer_guards.items() if v[0] > now}
         for key, cursor in list(self.closed_cursors.items()):
             if cursor.expires < now:
                 self._drop_closed_cursor(key)
@@ -356,7 +400,7 @@ class Engine:
         if kind == 'flow_seed':
             self.seed(key, raw, now, wall)
         elif kind == 'flow':
-            self._metadata(key, raw, now)
+            return self._metadata(key, raw, now)
         elif key in self.closed_cursors:
             cursor = self.closed_cursors[key]
             if raw.get('first_seen_at', cursor.birth) != cursor.birth:
@@ -465,6 +509,10 @@ class Engine:
                 # become a second byte ledger. Older identities are tombstones.
                 self._ignore(key, now)
                 self.counters['duplicate_identities'] += 1
+                if birth == alias.birth:
+                    self._protect(alias, raw)
+                    if alias.guards or self._allowlisted(alias):
+                        return alias
                 return
             alias.closed = True
             reused_identity = True
@@ -483,12 +531,17 @@ class Engine:
         if reused_identity:
             flow.valid_after = max(flow.valid_after, now + WINDOW)
         self._enrich(flow, raw)
+        veto = self.peer_guards.get((flow.proto, flow.peer, flow.dport))
+        if veto and now < veto[0]:
+            flow.guards.add(veto[1])
         self.flows[key] = flow
         self.tuples[tuple_key] = key
         self.members.setdefault(group_key, set()).add(key)
         group = self.groups.get(group_key)
         if group is not None:
             group.members = self.members[group_key]
+        if not reused_identity and closed is None and alias_closed is None and flow.valid_after <= now:
+            return flow
 
     def _activate(self, flow, now):
         group = self.groups.get(flow.group)
@@ -533,20 +586,31 @@ class Engine:
             self._group_gap(flow.group, now, 'metadata_recovered')
             self.counters['metadata_recovered'] += 1
 
+    def protect_endpoint(self, endpoint, guard, now):
+        """A NAT mirror can learn the media label before the LAN stream."""
+        previous = self.peer_guards.get(endpoint)
+        if not previous and len(self.peer_guards) >= MAX_PEER_GUARDS:
+            self.peer_guards.pop(next(iter(self.peer_guards)))
+            self.counters['peer_guard_evictions'] += 1
+        self.peer_guards[endpoint] = (now + SHORT_WINDOW, guard)
+        if previous and now < previous[0]:
+            return []
+        updates = []
+        for flow in self.flows.values():
+            if (flow.proto, flow.peer, flow.dport) == endpoint:
+                flow.guards.add(guard)
+                updates.append(self.protection_update(flow.key))
+        return updates
+
     def _protect(self, flow, raw):
         # DNS association is sufficient to honor an explicit opt-out, never
         # sufficient to add PCDN points or extend a hint to other connections.
         if any(domain_matches(raw.get(name), self.settings['allow_domains'])
                for name in ('host_server_name', 'dns_host_name')):
             flow.allow_hint = True
-        for name in ('detected_protocol_name', 'detected_application_name'):
-            value = raw.get(name)
-            if isinstance(value, str) and len(value) <= 128 and _protocol_key(value) in _VPN:
-                flow.guards.add('protected_transport')
-        if raw.get('proxy') is True or raw.get('attribution') in ('proxy', 'tunnel', 'redirect'):
-            flow.guards.add('unsupported_proxy')
-        if raw.get('shared_transport') is True:
-            flow.guards.add('shared_transport')
+        guard = transport_guard(raw)
+        if guard:
+            flow.guards.add(guard)
 
     def _enrich(self, flow, raw):
         self._protect(flow, raw)
@@ -787,7 +851,7 @@ class Engine:
                     continue
                 up, down = own[member]
                 value, reasons = base_score, base_reasons
-                if self.settings['pcdn_domains'] and domain_matches(flow.host, self.settings['pcdn_domains']):
+                if domain_matches(flow.host, self.settings['pcdn_domains']):
                     value, reasons = score(metrics, True, self.settings['weights'])
                 guards = set(flow.guards)
                 if metrics_cache[member][4]:
@@ -823,33 +887,30 @@ class Engine:
         self.last_candidate_count = len(rows)
         return sorted(rows, key=lambda row: (-max(row['score'], row['device_score']), -row['score'], -row['upload'], row['id']))
 
-    def fast_metadata(self, now):
+    def fast_metadata(self, now, sockets=None):
         """Identity/protection only; Netify byte totals never enter fast scoring."""
-        rows = []
-        for flow in self.flows.values():
-            if self.tuples.get(self._tuple(flow)) != flow.key:
-                continue
-            guards = set(flow.guards)
-            if self._allowlisted(flow):
-                guards.add('allowlisted')
-            if now < flow.suppressed_until:
-                guards.add('suppressed')
-            # Ports identify actions, not behavior cohorts. Keep independently
-            # identified applications/hosts apart to avoid lending a P2P score
-            # to an unrelated upload by the same client. Unclassified traffic
-            # still needs all independent distribution and current-flow gates.
-            application = _protocol_key(flow.application)
-            label = (('application', application) if application not in _GENERIC else
-                     ('host', flow.host) if flow.host else ('protocol', _protocol_key(flow.protocol)))
-            cohort = _identifier((flow.key[0], flow.mac, flow.proto, label))
-            rows.append(dict(id=_identifier((flow.key, flow.birth)), group=_identifier(flow.group),
-                             cohort=cohort, application=flow.application,
-                             scope=_identifier((flow.key[0], flow.mac, flow.proto)),
-                             interface=flow.key[0], mac=flow.mac, ip=flow.ip, peer=flow.peer,
-                             sport=flow.sport, dport=flow.dport, proto=flow.proto,
-                             protocol=flow.protocol or ('TCP' if flow.proto == 6 else 'UDP'),
-                             host=flow.host, birth=flow.birth, guards=sorted(guards), closed=flow.closed))
-        return rows
+        return [self.fast_flow(flow, now) for flow in self.flows.values()
+                if (sockets is None or (flow.ip, flow.proto, flow.sport) in sockets)
+                and self.tuples.get(self._tuple(flow)) == flow.key]
+
+    def fast_flow(self, flow, now):
+        guards = set(flow.guards)
+        if self._allowlisted(flow):
+            guards.add('allowlisted')
+        if now < flow.suppressed_until:
+            guards.add('suppressed')
+        # Keep applications and hosts separate when receivers rotate ports.
+        application = _protocol_key(flow.application)
+        label = (('application', application) if application not in _GENERIC else
+                 ('host', flow.host) if flow.host else ('protocol', _protocol_key(flow.protocol)))
+        cohort = _identifier((flow.key[0], flow.mac, flow.ip, flow.proto, label))
+        return dict(id=_identifier((flow.key, flow.birth)), group=_identifier(flow.group),
+                    cohort=cohort, application=flow.application,
+                    scope=_identifier((flow.key[0], flow.mac, flow.proto)),
+                    interface=flow.key[0], mac=flow.mac, ip=flow.ip, peer=flow.peer,
+                    sport=flow.sport, dport=flow.dport, proto=flow.proto,
+                    protocol=flow.protocol or ('TCP' if flow.proto == 6 else 'UDP'),
+                    host=flow.host, birth=flow.birth, guards=sorted(guards), closed=flow.closed)
 
     def protection_update(self, key):
         """O(1) lookup after consuming a report, including malformed counters."""
@@ -862,6 +923,7 @@ class Engine:
         if not guards:
             return None
         return dict(id=_identifier((flow.key, flow.birth)), guards=sorted(guards),
+                    scope=_identifier((flow.key[0], flow.mac, flow.proto)),
                     interface=flow.key[0], mac=flow.mac, ip=flow.ip, peer=flow.peer,
                     sport=flow.sport, dport=flow.dport, proto=flow.proto)
 

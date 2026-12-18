@@ -182,8 +182,44 @@ msgstr "刷新失败，已保留上次结果。请稍后重试。"
 msgid "All devices"
 msgstr "全部设备"
 
-msgid "Time range"
-msgstr "时间范围"
+msgid "Report period"
+msgstr "统计时段"
+
+msgid "All retained records"
+msgstr "全部保留记录"
+
+msgid "%s hours"
+msgstr "%s 小时"
+
+msgid "Totals and rankings"
+msgstr "总量与排行"
+
+msgid "Includes the current partial hour."
+msgstr "含尚未结束的本小时"
+
+msgid "All retained details"
+msgstr "全部保留明细"
+
+msgid "Follow report · %s"
+msgstr "跟随统计时段 · %s"
+
+msgid "Last 60 minutes · chart only"
+msgstr "最近 60 分钟 · 仅曲线"
+
+msgid "Per minute"
+msgstr "每分钟"
+
+msgid "Per hour"
+msgstr "每小时"
+
+msgid "Every %s hours"
+msgstr "每 %s 小时"
+
+msgid "These filters only support hourly data. The chart follows the report period."
+msgstr "当前筛选仅有小时数据，曲线跟随统计时段。"
+
+msgid "Chart period"
+msgstr "曲线时段"
 
 msgid "All"
 msgstr "全部"
@@ -816,6 +852,12 @@ msgstr "代理进程"
 msgid "VPN / tunnel"
 msgstr "VPN／隧道"
 
+msgid "Router origin"
+msgstr "路由器本机"
+
+msgid "Router origin, process unknown"
+msgstr "路由器发起，进程未确认"
+
 msgid "Router process"
 msgstr "路由器进程"
 
@@ -900,6 +942,18 @@ msgstr "RX 差额"
 msgid "No WAN deltas were recorded. Netify must monitor an external interface; old gaps are not reconstructed."
 msgstr "尚无 WAN 增量记录。Netify 需监听外部接口；不会补造此前的缺口。"
 
+msgid "Via tunnel %s"
+msgstr "经隧道 %s"
+
+msgid "Received via tunnel"
+msgstr "经隧道接收 ↓"
+
+msgid "Sent via tunnel"
+msgstr "经隧道发送 ↑"
+
+msgid "Tunnel traffic identified by route is included in the device totals. Earlier unlabelled traffic is excluded from this breakdown."
+msgstr "以下是设备总量中按路由识别的隧道流量。此前未标记的流量不在此明细内。"
+
 msgid "Tunnel interface counters"
 msgstr "隧道接口计数"
 
@@ -915,11 +969,8 @@ msgstr "尚无隧道计量样本；没有独立隧道接口的代理无法通过
 msgid "Device VPN subset — upload: %s; download: %s. Already included in device totals; inner destinations remain unknown."
 msgstr "设备侧 VPN 子集 — 上传：%s；下载：%s。已包含在设备总量中，隧道内最终去向仍未知。"
 
-msgid "Actual window: %s to %s. The selected number of hour buckets includes the unfinished current hour; this is not an exact rolling window."
-msgstr "实际范围：%s 至 %s。所选小时桶数量包含尚未结束的当前小时，并非精确滚动时间窗口。"
-
 msgid "Current hour"
-msgstr "当前小时"
+msgstr "本小时"
 
 msgid "Tracking capacity was reached. Metadata may be incomplete; identities whose duplicate guards were evicted are omitted instead of counted again."
 msgstr "跟踪容量已达上限，元数据可能不完整；重复保护记录被淘汰的连接会停止入账，不会再当成新连接计数。"
@@ -932,9 +983,6 @@ msgstr "为保留重复保护而跳过的事件数：%s。"
 
 msgid "Events omitted due to old or invalid capture timestamps: %s."
 msgstr "因采集时间戳过旧或无效而跳过的事件数：%s。"
-
-msgid "WAN reports delayed over 30 seconds: %s; maximum observed delay: %s seconds. Buckets use arrival time, without redistributing bytes."
-msgstr "WAN 报告延迟超过 30 秒的事件：%s；观察到的最大延迟：%s 秒。按到达时间入桶，不重新分摊字节。"
 
 msgid "VPN endpoints (not inner destinations)"
 msgstr "VPN 端点（不是隧道内最终去向）"
@@ -1195,21 +1243,6 @@ msgstr "无法读取设置；成功读取配置后才能修改。"
 msgid "Showing the last successful response; current status is unknown."
 msgstr "当前显示上次成功读取的结果；最新状态未知。"
 
-msgid "Chart window"
-msgstr "图表时间范围"
-
-msgid "Recent 60 minutes"
-msgstr "最近60分钟"
-
-msgid "Selected time range"
-msgstr "所选时间范围"
-
-msgid "Chart window: %s to %s. Totals and rankings use the time range selected above."
-msgstr "图表时间范围：%s 至 %s。总量和排行榜使用上方选择的时间范围。"
-
-msgid "Application and traffic filters use hourly curves for the selected time range."
-msgstr "应用和流量筛选使用所选时间范围的小时曲线图。"
-
 msgid "No minute history yet. New observations will appear here; earlier minutes cannot be reconstructed."
 msgstr "暂无分钟历史数据。新的采集数据会显示在此，无法还原此前的分钟记录。"
 
@@ -1438,8 +1471,17 @@ msgstr "持续跨端口分发"
 msgid "Fast detection combines ports and checks new bytes every second. Bursts need 8 uploading peers; rotating uploads need 4 peers across 3 networks and 2 MiB of distributed evidence. A 30-minute lookback does not require waiting 30 minutes."
 msgstr "快速识别每秒检查新增流量，并跨端口汇总。突发分发需 8 个上传对端；轮换分发需覆盖 3 个网段的 4 个对端及 2 MiB 分发证据。回看 30 分钟不代表必须等待 30 分钟。"
 
-msgid "History alone cannot trigger a decision: new peers need 512 KiB of current upload, returning qualified peers need 32 KiB, with repeated upload progress. VPN and allowlist protections take priority."
-msgstr "历史记录不能单独触发判定：新对端还需本次上传 512 KiB，已满足条件的回访对端需 32 KiB，并持续产生上传。VPN 和放行名单始终优先。"
+msgid "Only uploads can be blocked. Sustained uploads to four independent networks can prepare a rule for a new peer. It takes effect only after further upload growth. VPNs, proxies, recognized calls and allowed traffic stay exempt."
+msgstr "仅拦截上行流量。持续向四个独立网段上传后，系统可为新对端预设条件规则，只有继续上传并达到条件才会丢包。VPN、代理、已识别的通话和放行名单内的流量继续放行。"
+
+msgid "Conditional upload rule simulated only"
+msgstr "仅模拟上行条件规则，未执行"
+
+msgid "Kernel confirmed an upload drop"
+msgstr "内核已确认上行丢包"
+
+msgid "Waiting for upload growth"
+msgstr "等待上行流量达到条件"
 
 msgid "Distribution history unavailable:"
 msgstr "分发历史不可用："
@@ -1449,6 +1491,30 @@ msgstr "跨端口上传对端："
 
 msgid "Distributed upload evidence:"
 msgstr "分发上传证据："
+
+msgid "Groups with upload drops"
+msgstr "已拦截上行的分发组"
+
+msgid "Resumed uploads blocked again"
+msgstr "复发后再次拦截"
+
+msgid "Verified handoff hits"
+msgstr "借助同组证据命中"
+
+msgid "Released on direction change"
+msgstr "方向改变后放行"
+
+msgid "Passed at this hook after the first drop"
+msgstr "首次丢包后本环节放行"
+
+msgid "Timing uncertain"
+msgstr "无法确定先后顺序"
+
+msgid "Session totals cover matched groups only. Later firewall rules may still drop packets. Use WAN records to check actual egress."
+msgstr "本次运行只统计已匹配的组。后续防火墙规则仍可能丢包，实际外发量请查 WAN 记录。"
+
+msgid "Some group observations could not be saved."
+msgstr "部分分组记录未能保存。"
 
 msgid "Cross-port history:"
 msgstr "跨端口历史："
@@ -1479,3 +1545,63 @@ msgstr "因记录限制而丢失："
 
 msgid "Platform precheck failed; this score is not an executable block."
 msgstr "平台预检未通过；此次评分不代表可以执行封禁。"
+
+msgid "Device totals"
+msgstr "设备合计"
+
+msgid "Measurement point"
+msgstr "统计位置"
+
+msgid "Since collection started"
+msgstr "本次采集会话"
+
+msgid "Kernel connection events · %s matched WAN reports · %s matched tunnel lookups"
+msgstr "内核连接事件 · WAN 报告匹配 %s 次 · 隧道查询匹配 %s 次"
+
+msgid "Connection events unavailable. Using periodic snapshots."
+msgstr "连接事件不可用，正在使用定期快照。"
+
+msgid "Connection event gaps · %s"
+msgstr "连接事件缺口 · %s 次"
+
+msgid "Duplicate reports ignored"
+msgstr "已忽略重复报告"
+
+msgid "WAN reports skipped at the tracking limit"
+msgstr "达到追踪上限时跳过的 WAN 报告"
+
+msgid "Tunnel reports awaiting a match · %s"
+msgstr "等待隧道匹配 · %s 条"
+
+msgid "Recovered"
+msgstr "已补记"
+
+msgid "Unconfirmed local traffic, possibly via a tunnel"
+msgstr "路径未确认的本地流量，可能包含隧道流量"
+
+msgid "Assigned to the activity minute"
+msgstr "已按活动时间校正"
+
+msgid "Uncertain timing, kept at arrival"
+msgstr "时段不确定，按收到时间统计"
+
+msgid "Skipped reports can contain repeated bytes. Do not add them to traffic totals."
+msgstr "跳过的报告可能包含重复字节，请勿加到流量总计。"
+
+msgid "Traffic reconciliation"
+msgstr "流量对账"
+
+msgid "WAN reports delayed over 30 seconds · %s · longest delay %s s"
+msgstr "延迟超过 30 秒的 WAN 报告 · %s 条 · 最长 %s 秒"
+
+msgid "Some traffic has no device match"
+msgstr "部分流量未匹配到设备"
+
+msgid "Awaiting attribution"
+msgstr "等待识别"
+
+msgid "Device attribution incomplete"
+msgstr "设备归属不完整"
+
+msgid "%s min"
+msgstr "%s 分钟"

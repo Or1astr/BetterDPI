@@ -1,9 +1,11 @@
 """Independent kernel interface accounting; never mixed into DPI rankings."""
+import ipaddress
 import json
 import re
 import socket
 import struct
 import time
+from collections import OrderedDict
 from pathlib import Path
 import netify_storage
 
@@ -14,6 +16,64 @@ TUNNEL_KINDS = frozenset(('wireguard', 'tun', 'gre', 'gretap', 'ip6gre',
                           'xfrm', 'vxlan', 'geneve'))
 TUNNEL_DISCOVERY_INTERVAL = 30
 TUNNEL_LIMIT = 64
+
+
+def _kernel_get(message, reply, family, body):
+    request = struct.pack('=IHHII', 16+len(body), message, 1, 1, 0) + body
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as client_socket:
+        client_socket.settimeout(.005)
+        client_socket.sendto(request, (0, 0))
+        data, _, flags, address = client_socket.recvmsg(8192)
+    if address[0] or flags & socket.MSG_TRUNC or len(data) < 28:
+        return None
+    size, kind, flags, seq, _ = struct.unpack_from('=IHHII', data)
+    if size != len(data) or kind != reply or flags & 2 or seq != 1 or data[16] != family:
+        return None
+    return data
+
+
+def neighbour_mac(interface, client):
+    """Single read-only RTM_GETNEIGH. Do not initiate neighbour discovery."""
+    addr = ipaddress.ip_address(client)
+    family = socket.AF_INET if addr.version == 4 else socket.AF_INET6
+    index = socket.if_nametoindex(interface)
+    body = struct.pack('=BBHiHBB', family, 0, 0, index, 0, 0, 0)
+    body += struct.pack('=HH', len(addr.packed)+4, 1) + addr.packed
+    data = _kernel_get(30, 28, family, body)
+    if not data or struct.unpack_from('=i', data, 20)[0] != index:
+        return None
+    state = struct.unpack_from('=H', data, 24)[0]
+    attrs = dict(_attributes(data[28:]))
+    mac = attrs.get(2, b'')
+    if (state not in (2, 4, 8, 16, 128) or attrs.get(1) != addr.packed or
+            len(mac) != 6 or mac[0] & 1 or not any(mac)):
+        return None
+    return mac.hex(':')
+
+
+def forward_ifindex(interface, client, peer):
+    """Ask the local kernel for the unmarked LAN forwarding route. No data is sent."""
+    source, target = ipaddress.ip_address(client), ipaddress.ip_address(peer)
+    if (source.version != target.version or source == target or
+            any(a.is_multicast or a.is_loopback or a.is_unspecified or a.is_link_local
+                for a in (source, target))):
+        return None
+    family = socket.AF_INET if source.version == 4 else socket.AF_INET6
+    bits = source.max_prefixlen
+    def attribute(kind, value):
+        return struct.pack('=HH', len(value)+4, kind) + value
+    ingress = socket.if_nametoindex(interface)
+    body = struct.pack('=BBBBBBBBI', family, bits, bits, 0, 0, 0, 0, 0, 0)
+    body += attribute(1, target.packed) + attribute(2, source.packed)
+    body += attribute(3, struct.pack('=I', ingress))
+    data = _kernel_get(26, 24, family, body)
+    if data and data[23] == 2:  # RTN_LOCAL. Distinguish host delivery from a failed lookup.
+        return 0
+    if not data or data[23] != 1:  # RTN_UNICAST
+        return None
+    outputs = [struct.unpack('=I', value)[0] for key, value in _attributes(data[28:])
+               if key == 4 and len(value) == 4]
+    return outputs[0] if len(outputs) == 1 and outputs[0] != ingress else None
 
 
 def _attributes(data):
@@ -143,6 +203,9 @@ class InterfaceAccounting:
         self.tunnel_error = ''
         self.tunnels = {}
         self.last_discovery = float('-inf')
+        self.route_cache = OrderedDict()
+        self.tunnel_legs = OrderedDict()
+        self.route_second = self.route_requests = 0
         db.execute('''CREATE TABLE IF NOT EXISTS interface_baseline (
             name TEXT PRIMARY KEY, identity TEXT, download INTEGER, upload INTEGER, sampled INTEGER)''')
         db.execute('''CREATE TABLE IF NOT EXISTS interface_hourly (
@@ -167,22 +230,86 @@ class InterfaceAccounting:
         self.db.execute('INSERT OR REPLACE INTO interface_baseline VALUES (?,?,?,?,?)',
                         (name, identity, download, upload, now))
 
-    def sample(self, now):
-        tunnel_errors = []
-        monotonic = time.monotonic()
+    def refresh_tunnels(self, monotonic):
         if monotonic-self.last_discovery >= TUNNEL_DISCOVERY_INTERVAL:
             self.last_discovery = monotonic
+            self.route_cache.clear()
             try:
                 self.tunnels = discover_tunnels()
                 self.tunnel_error = ''
             except (OSError, ValueError, AttributeError) as exc:
                 self.tunnels = {}
                 self.tunnel_error = str(exc)
+
+    def routed_mac(self, interface, original, leg, observed):
+        # Mesh forwarding can present a different link address in each
+        # direction. Require both current legs of this exact SNAT mapping
+        # and a neighbour agreeing with one of them before merging.
+        if leg not in ('original', 'snat'):
+            return observed
+        now = time.monotonic()
+        key = (interface, original)
+        evidence = self.tunnel_legs.setdefault(key, {})
+        self.tunnel_legs.move_to_end(key)
+        if len(self.tunnel_legs) > 256:
+            self.tunnel_legs.popitem(last=False)
+        evidence[leg] = (observed, now)
+        other, seen = evidence.get('snat' if leg == 'original' else 'original', (None, 0))
+        if not other or observed == other or not 0 <= now-seen < 60:
+            return observed
+        mac, checked = evidence.get('neighbour', (None, float('-inf')))
+        if not 0 <= now-checked < 15:
+            try:
+                mac = neighbour_mac(interface, original[1])
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                mac = None
+            evidence['neighbour'] = (mac, now)
+        return mac if mac in (other, observed) else observed
+
+    def tunnel_route(self, interface, client, peer):
+        if not self.tunnels or interface in self.tunnels:
+            return None
+        now = time.monotonic()
+        key = (interface, client, peer)
+        hit = self.route_cache.get(key)
+        if hit and 0 <= now-hit[0] < 15:
+            return hit[1]
+        if int(now) != self.route_second:
+            self.route_second, self.route_requests = int(now), 0
+        if self.route_requests >= 64:
+            return None
+        self.route_requests += 1
+        try:
+            index = forward_ifindex(interface, client, peer)
+            link = next((name for name, (_, i) in self.tunnels.items() if i == index), None)
+            if link and socket.if_nametoindex(link) != index:
+                link = None
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            return None
+        self.route_cache[key] = (now, link, index)
+        self.route_cache.move_to_end(key)
+        if len(self.route_cache) > 1024:
+            self.route_cache.popitem(last=False)
+        return link
+
+    def local_destination(self, interface, client, peer):
+        hit = self.route_cache.get((interface, client, peer))
+        return bool(hit and 0 <= time.monotonic()-hit[0] < 15 and hit[2] == 0)
+
+    def sample(self, now, settings=None):
+        tunnel_errors = []
+        self.refresh_tunnels(time.monotonic())
         # Retain discovery errors until a successful rescan, not just one tick.
         discovery_error = self.tunnel_error
         try:
             boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-            interfaces = active_interfaces()
+            if settings is None:
+                interfaces = active_interfaces()
+            else:
+                selected = settings['interface']
+                if selected is None:
+                    raise ValueError(settings['config_error'] or 'Invalid interface setting')
+                interfaces = [selected] if selected else []
             sources = {name: (name, None) for name in interfaces}
             sources.update({TUNNEL_PREFIX+kind+'/'+name: (name, index)
                             for name, (kind, index) in self.tunnels.items()})

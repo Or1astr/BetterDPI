@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 import json
 import os
 import secrets
+from betterdpi_files import runtime_file
 
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -13,11 +14,34 @@ MAX_PENDING = 256
 DEFAULT_DIRECTORY = '/tmp/betterdpi-anti-pcdn'
 
 IDENTITY_FIELDS = ('id', 'ct_id', 'group', 'mac', 'ip', 'peer', 'sport', 'dport', 'proto')
-EVIDENCE_FIELDS = ('score', 'upload', 'download', 'connection_upload_bytes', 'observed_seconds',
+EVIDENCE_FIELDS = ('score', 'upload', 'download', 'birth', 'connection_upload_bytes', 'connection_download_bytes', 'observed_seconds',
                    'evidence_source', 'detection_path', 'required_upload_bytes', 'upload_observations',
-                   'metrics', 'history_metrics')
+                   'initial_upload_bytes', 'baseline_source', 'threshold_basis', 'anchor_lease',
+                   'continuation_refreshes', 'metrics', 'history_metrics')
 COHORT_FIELDS = ('serving_peers', 'peers', 'upload', 'download', 'upload_minutes',
-                 'distributed_upload', 'networks', 'active_observations')
+                 'distributed_upload', 'networks', 'active_observations', 'supporting_peers', 'socket_witnesses')
+
+
+def json_line(record):
+    return (json.dumps(record, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+
+
+def append_journal(path, payload, file_limit):
+    """Append complete JSON lines. A short write must be safe to retry."""
+    fd = runtime_file(path, append=True)
+    try:
+        size = os.fstat(fd).st_size
+        if size and size + len(payload) > file_limit:
+            os.replace(path, path + '.1')
+            replacement = runtime_file(path, append=True)
+            os.close(fd)
+            fd = replacement
+        written = os.write(fd, payload)
+        if written != len(payload):
+            os.ftruncate(fd, os.fstat(fd).st_size - written)
+            raise OSError('short journal write')
+    finally:
+        os.close(fd)
 
 
 class AutoJournal:
@@ -41,7 +65,7 @@ class AutoJournal:
         if 'chain' in row:
             record['lease'] = row['chain']
         try:
-            line = (json.dumps(record, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+            line = json_line(record)
         except (ValueError, TypeError) as exc:
             self.error = str(exc)[:200]
             self.dropped += 1
@@ -76,21 +100,7 @@ class AutoJournal:
         if not self.pending:
             return
         try:
-            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-            try:
-                size = os.stat(self.path, follow_symlinks=False).st_size
-            except FileNotFoundError:
-                size = 0
-            if size + self.pending_bytes > MAX_FILE_BYTES:
-                os.replace(self.path, self.path + '.1')
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'ab', buffering=0) as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                batch = b''.join(self.pending)
-                written = handle.write(batch)
-                if written != len(batch):
-                    os.ftruncate(handle.fileno(), os.fstat(handle.fileno()).st_size - written)
-                    raise OSError('short audit write')
+            append_journal(self.path, b''.join(self.pending), MAX_FILE_BYTES)
             self.written += len(self.pending)
             self.pending.clear()
             self.pending_bytes = 0
