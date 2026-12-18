@@ -15,45 +15,209 @@ import socket
 import subprocess
 import time
 
-from . import conntrack
-from .fast import FRESH_SAMPLE_SECONDS, MAX_POLL_GAP
+from . import conntrack, wave
+from .fast import (CONTINUING_PATH, EARLY_GROUP_UPLOAD, EARLY_PATH, FRESH_SAMPLE_SECONDS,
+                   HANDOFF_PATH, HANDOFF_UPLOAD, MAX_POLL_GAP,
+                   MIN_OTHER_RECEIVERS, OPEN_TOTAL, ROTATED_OPEN, SOCKET_OPEN, SOCKET_UPLOAD,
+                   STAGGERED, STAGGERED_PEER_UPLOAD, LIVE_GROWTH, LIVE_SOCKET, WAITING_SOCKET, extended_gate,
+                   LIVE_SECONDS, LIVE_RECEIVERS, LIVE_REPLY_LIMIT, LIVE_UPLOAD)
+from .history import MIN_LIVE_GROWTH, MIN_PEER_UPLOAD
 
 TABLE = "betterdpi_anti_pcdn"
 OWNER = "BetterDPI Anti-PCDN leases v1"
 MAX_LEASES = 256
 MAX_DEVICE_LEASES = 32
+MAX_WAVE_LEASES = 24
+MAX_SCRIPT_BYTES = 16384
 CAPABILITY_TTL = 5
 INSPECTION_TTL = 30
 MAX_AGE = 15
 SCOPED_FORWARD_PRIORITY = 10
 DROPPED_UPLOAD = "dropped_upload"
 DROPPED_DOWNLOAD = "dropped_download"
-WARNING = "Rule installation is verified; actual software/hardware forwarding paths are not validated."
+GROWTH_GATE_SECONDS = 5
+HANDOFF_LEASE_SECONDS = 15
+LIVE_LEASE_SECONDS = 24
 
 
 class FirewallError(RuntimeError):
     pass
 
 
+def recheck_short_upload(row, resolved, sampled_twice):
+    """Confirm current direction and two separate increases on this kernel ID."""
+    up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
+    sampled_up, sampled_down = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
+    if (any(type(v) is not int or v < 0 for v in (up, down, sampled_up, sampled_down))
+            or up < sampled_up or down < sampled_down):
+        return 'counter_recheck_incomplete'
+    extra_up, extra_down = up - sampled_up, down - sampled_down
+    if (row['upload'] + extra_up < 4 * max(1, row['download'] + extra_down)
+            or (extra_down >= MIN_LIVE_GROWTH and extra_up < 4 * extra_down)):
+        return 'upload_direction_changed'
+    if (not sampled_twice or row.get('threshold_basis') == OPEN_TOTAL) and (
+            extra_up < MIN_LIVE_GROWTH or extra_up < 4 * extra_down):
+        return 'awaiting_upload_growth'
+    return ''
+
+
+def packet_growth_limits(row, resolved):
+    """Bounds for the very next upload burst, after a clean but flat exact GET."""
+    if (row.get('aggregation') != 'cross_port'
+            or row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS
+            or row['upload'] < MIN_LIVE_GROWTH or row['upload'] < 4 * max(1, row['download'])):
+        return None
+    checked_up, checked_down = resolved['upload_bytes'], resolved['download_bytes']
+    sampled_up, sampled_down = row['connection_upload_bytes'], row['connection_download_bytes']
+    # A small amount of ACK traffic can still arrive. Even at the maximum
+    # allowed download, new upload must dominate since both sample and GET.
+    max_down = checked_down + MIN_LIVE_GROWTH // 4
+    min_up = max(checked_up + MIN_LIVE_GROWTH,
+                 sampled_up + 4 * (max_down - sampled_down), 4 * max_down)
+    return (min_up, max_down) if min_up < 2 ** 63 else None
+
+
+def burst_limits(row, resolved, normal):
+    """Alternative gates for a verified UDP upload that pauses between bursts.
+
+    Extra return traffic must be paid for by at least 16 times as much
+    additional upload, both since the last sample and since the final GET.
+    """
+    path = row.get('detection_path')
+    if (not normal or path not in (HANDOFF_PATH, CONTINUING_PATH)
+            or (path == HANDOFF_PATH and not row.get('anchor_lease'))
+            or extended_gate(row) or row.get('guards') or row.get('proto') != 17
+            or row.get('decision') != 'block' or not row.get('threshold_met')
+            or row.get('evidence_source') != 'conntrack_fast'
+            or row.get('aggregation') != 'cross_port'
+            or row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS):
+        return ()
+    up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
+    before, reverse = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
+    if (any(type(v) is not int or v < 0 for v in (up, down, before, reverse))
+            or up < before or down < reverse or up < 16 * max(1, down)
+            or before < 16 * max(1, reverse)):
+        return ()
+    limits = []
+    for allowance in (4096, 16384):
+        ceiling = down + allowance
+        floor = max(normal[0], up + 16*allowance, before + 16*(ceiling-reverse), 16*ceiling)
+        if floor < 2**63 and ceiling > normal[1]:
+            limits.append((floor, ceiling))
+    return tuple(limits)
+
+
+def handoff_growth_limits(row, resolved):
+    """The first drop needs new directional bytes after this exact identity check."""
+    up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
+    before, reverse = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
+    if (any(type(v) is not int or not 0 <= v < 2**63 for v in (up, down, before, reverse))
+            or up < before or down < reverse or row.get('aggregation') != 'cross_port'
+            or row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS):
+        return None
+    basis = row.get('threshold_basis')
+    if row.get('detection_path') == wave.PATH:
+        metrics = row['metrics']
+        if (basis not in ('wave_growth', 'wave_continuation')
+                or basis == 'wave_continuation' and not row.get('anchor_lease')
+                or not row.get('threshold_met') or row.get('decision') != 'block'
+                or metrics.get('networks', 0) < wave.NETWORKS
+                or metrics.get('distributed_upload', 0) < wave.MIN_EVIDENCE
+                or metrics.get('active_observations', 0) < 3
+                or metrics.get('upload', 0) < 8 * max(1, metrics.get('download', 0))
+                or len(set(row.get('_support', ()))) < wave.NETWORKS - 1
+                or not wave.MIN_GROWTH <= row['upload'] <= before
+                or row['upload'] < 8 * max(row['download'], 1) or before < 8 * max(reverse, 1)
+                or up < 8 * max(down, 1) or down - reverse > 1024 and up - before < 8*(down - reverse)):
+            return None
+        # The group authorizes preparation only. An exact member must keep
+        # sending after the final GET, even if peers have spent the budget.
+        ceiling = down + 2048
+        floor = max(up + 16384, before + 8*(ceiling - reverse), 8*ceiling)
+        return (floor, ceiling) if floor < 2**63 else None
+    if extended_gate(row):
+        metrics = row['metrics']
+        waiting = basis == WAITING_SOCKET
+        if waiting:
+            if row.get('detection_path') != HANDOFF_PATH or not row.get('anchor_lease'):
+                return None
+        elif (metrics.get('networks', 0) < LIVE_RECEIVERS
+              or metrics.get('supporting_peers', 0) < LIVE_RECEIVERS
+              or metrics.get('distributed_upload', 0) < EARLY_GROUP_UPLOAD):
+            return None
+        if basis in (LIVE_SOCKET, WAITING_SOCKET):
+            if (row.get('proto') != 17 or (not waiting and metrics.get('socket_witnesses', 0) < LIVE_RECEIVERS)
+                    or not 0 < before < LIVE_UPLOAD or not 0 < reverse <= LIVE_REPLY_LIMIT):
+                return None
+        elif (basis != LIVE_GROWTH or not HANDOFF_UPLOAD <= row['upload'] <= before
+              or row['upload'] < 8 * max(1, row['download']) or before < 8 * max(1, reverse)):
+            return None
+        if (down > LIVE_REPLY_LIMIT and up < 8 * down
+                or down-reverse > 1024 and up-before < 8 * (down-reverse)):
+            return None
+        # Grant room for a request, then require a fresh, strongly asymmetric
+        # burst after GET. Nothing drops on the basis of a handshake alone.
+        ceiling = down + LIVE_UPLOAD // 8
+        floor = max(up + LIVE_UPLOAD, 8 * ceiling, before + 8 * (ceiling - reverse))
+        return (floor, ceiling) if floor < 2**63 else None
+    early = row.get('detection_path') == EARLY_PATH
+    if early:
+        metrics = row['metrics']
+        minimum = STAGGERED_PEER_UPLOAD if basis == STAGGERED else MIN_PEER_UPLOAD
+        if (metrics.get('networks', 0) < 4 or metrics.get('distributed_upload', 0) < EARLY_GROUP_UPLOAD
+                or row['upload'] < minimum or before < row['upload'] or reverse > before // 8
+                or basis not in ('window_growth', STAGGERED)):
+            return None
+    elif not row.get('anchor_lease'):
+        return None
+    opening = basis in (SOCKET_OPEN, ROTATED_OPEN)
+    if basis == ROTATED_OPEN and (before < HANDOFF_UPLOAD or before < 8 * max(1, reverse)):
+        return None
+    if not opening and (not early and basis != 'window_growth' or row['upload'] < HANDOFF_UPLOAD
+                        or row['upload'] < 8 * max(1, row['download'])):
+        return None
+    if (down > 1024 and up < 8 * down) or (down - reverse > 1024 and up - before < 8 * (down - reverse)):
+        return None
+    growth = SOCKET_UPLOAD if opening else HANDOFF_UPLOAD
+    # Count growth since the first exact sample once. Even a busy flow must
+    # send fresh upload after the final GET before the kernel can drop it.
+    max_down = down + MIN_LIVE_GROWTH // 8
+    min_up = max(up + MIN_LIVE_GROWTH, before + growth, 8 * max_down, before + 8 * (max_down - reverse))
+    return (min_up, max_down) if min_up < 2**63 else None
+
+
 def run_bounded(args, data=None):
     """A bounded subprocess, including output size (communicate alone is unbounded)."""
     payload = data.encode() if data is not None else None
-    if payload is not None and len(payload) > 4096:
+    if payload is not None and len(payload) > MAX_SCRIPT_BYTES:
         raise FirewallError("firewall command is too large")
     process = subprocess.Popen(args, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = bytearray()
     deadline = time.monotonic() + 1.0
     try:
-        if payload is not None:
-            process.stdin.write(payload)
-            process.stdin.close()
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
+            if payload is not None:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+                pending = memoryview(payload)
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
+                ready = selector.select(remaining) if remaining > 0 else ()
+                if not ready:
                     raise FirewallError("firewall command timed out")
+                if ready[0][0].fileobj is process.stdin:
+                    try:
+                        pending = pending[os.write(process.stdin.fileno(), pending[:4096]):]
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pending = b''
+                    if not pending:
+                        selector.unregister(process.stdin)
+                        process.stdin.close()
+                    continue
                 part = os.read(process.stdout.fileno(), 65536)
                 if not part:
                     break
@@ -112,8 +276,55 @@ def physical_wan_ifindex(name):
         return None
 
 
+def pppoe_ifindices(allowed_names, physical_names, interfaces, parents, resolve):
+    """Corroborate a netifd PPPoE link using its hardware parent and default route."""
+    result = set()
+    for obj in interfaces:
+        if not isinstance(obj, dict) or obj.get('proto') != 'pppoe' or obj.get('up') is not True:
+            continue
+        dev, parent = obj.get('l3_device'), obj.get('device')
+        if (not isinstance(dev, str) or not isinstance(parent, str) or dev == parent
+                or dev not in allowed_names or parent not in physical_names or parent not in parents
+                or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}', dev)
+                or not any(isinstance(route, dict) and type(route.get('mask')) is int
+                           and route['mask'] == 0 and route.get('target') in ('0.0.0.0', '::')
+                           for route in obj.get('route', []))):
+            continue
+        index = resolve(dev)
+        if type(index) is int and 0 < index < 2**31:
+            result.add(index)
+    return result
+
+
+def _ppp_index(name):
+    link = '/sys/class/net/' + name
+    try:
+        if os.path.lexists(link + '/master'):
+            return None
+        with open(link + '/type', 'r') as f:
+            if f.read(16).strip() != '512':  # ARPHRD_PPP
+                return None
+        return socket.if_nametoindex(name)
+    except OSError:
+        return None
+
+
+def _pppoe_links(names, physical):
+    try:
+        with open('/proc/net/pppoe', 'r') as f:
+            parents = {line.split()[-1] for line in f.read(16384).splitlines()[1:] if line.split()}
+        if not parents.intersection(physical):
+            return set()
+        raw = run_bounded(['ubus', 'call', 'network.interface', 'dump'])
+        interfaces = json.loads(raw)['interface']
+        return pppoe_ifindices(names, physical, interfaces, parents, _ppp_index)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        return set()
+
+
 def wan_ifindices(records, resolve):
     indices = set()
+    allowed_names, physical_names = set(), set()
     for item in records:
         rule = item.get("rule", {})
         if (rule.get("family"), rule.get("table"), rule.get("chain")) != ("inet", "fw4", "accept_to_wan"):
@@ -137,9 +348,13 @@ def wan_ifindices(records, resolve):
             continue
         for name in names:
             if isinstance(name, str):
+                allowed_names.add(name)
                 index = resolve(name)
                 if type(index) is int and 0 < index < 2**31:
                     indices.add(index)
+                    physical_names.add(name)
+    if resolve is physical_wan_ifindex and allowed_names - physical_names:
+        indices.update(_pppoe_links(allowed_names, physical_names))
     return tuple(sorted(indices))
 
 
@@ -173,7 +388,8 @@ def capability(document, modules, resolve_wan=physical_wan_ifindex):
     proxy_modules = {name for name in names if "tproxy" in name}
     if proxy_modules - {"nft_tproxy", "nf_tproxy_ipv4", "nf_tproxy_ipv6"}:
         raise FirewallError("legacy transparent proxy forwarding is not supported")
-    if "tproxy" not in rules and not proxy_modules:
+    indices = wan_ifindices(records, resolve_wan)
+    if not indices and "tproxy" not in rules and not proxy_modules:
         return ()
     for item in records:
         chain = item.get("chain", {})
@@ -181,7 +397,6 @@ def capability(document, modules, resolve_wan=physical_wan_ifindex):
                 and (chain.get("family"), chain.get("table")) != ("inet", TABLE)
                 and (type(chain.get("prio")) is not int or chain["prio"] >= SCOPED_FORWARD_PRIORITY)):
             raise FirewallError("a later forward hook could change protected traffic marks")
-    indices = wan_ifindices(records, resolve_wan)
     if not indices:
         raise FirewallError("TPROXY coexistence requires a verified physical WAN interface")
     return indices
@@ -192,30 +407,55 @@ def lease_chain(token, identifier, serial):
 
 
 def lease_script(name, interface, identity, identifier, seconds, lan_direction="original", wan_index=None,
-                 count_connection=False):
+                 count_connection=False, growth_limits=None, handoff=False, live=False, bursts=()):
     version, proto, src, sport, dst, dport = identity
     family = "ip" if version == 4 else "ip6"
     lines = ["add chain inet %s %s { comment %s; }" % (TABLE, name, json.dumps(OWNER))]
-    # A single ID -> verdict lookup dispatches to at most two exact guard rules.
-    # Avoid ct-id concatenations: nft can lose their width metadata on readback.
-    for direction, interface_key in (("original", "iifname"), ("reply", "oifname")):
-        if lan_direction == "reply":
-            interface_key = "oifname" if direction == "original" else "iifname"
-        wan_guard = ""
-        if wan_index is not None:
-            wan_key = "oif" if interface_key == "iifname" else "iif"
-            wan_guard = " meta %s %d meta ipsec missing rt ipsec missing" % (wan_key, wan_index)
-        direction_is_upload = interface_key == "iifname"
-        counter = DROPPED_UPLOAD if direction_is_upload else DROPPED_DOWNLOAD
-        connection_counter = ""
-        if count_connection:
-            object_name = name + ("_up" if direction_is_upload else "_down")
-            lines.append("add counter inet %s %s { comment %s; }" % (TABLE, object_name, json.dumps(OWNER)))
-            connection_counter = " counter name " + object_name
-        lines.append("add rule inet %s %s meta nfproto ipv%s meta l4proto %s ct direction %s meta %s %s%s ct original %s saddr %s ct original proto-src %s ct original %s daddr %s ct original proto-dst %s meta mark 0 ct mark 0%s counter name %s drop comment %s" %
-                     (TABLE, name, version, "tcp" if proto == 6 else "udp", direction,
-                      interface_key, json.dumps(interface), wan_guard, family, src, sport, family, dst, dport,
-                      connection_counter, counter, json.dumps(name + ":" + direction)))
+    if lan_direction not in ('original', 'reply') or (handoff and not growth_limits):
+        raise FirewallError('missing exact direction or upload limits')
+    if live and (not handoff or not wan_index or not count_connection):
+        raise FirewallError('live distribution requires a verified direct uplink')
+    if bursts and (not growth_limits or not wan_index or not count_connection or live or proto != 17):
+        raise FirewallError('burst proof requires a verified direct UDP uplink')
+    if handoff:
+        lines.append("add set inet %s %s_live { typeof ct id; flags dynamic,timeout; timeout %ss; size 1; }"
+                     % (TABLE, name, seconds))
+        if not live:
+            lines.append("add element inet %s pending_uploads { %d timeout %ss }"
+                         % (TABLE, identifier, min(seconds, GROWTH_GATE_SECONDS)))
+    # LAN ingress is the only eligible direction, including for peer-initiated
+    # connections. Keep the paired audit counters compatible with old journals.
+    if count_connection:
+        for suffix in ('_up', '_down'):
+            lines.append("add counter inet %s %s { comment %s; }" % (TABLE, name+suffix, json.dumps(OWNER)))
+    wan_guard = " meta oif %d meta ipsec missing rt ipsec missing" % wan_index if wan_index else ""
+    guard = ("add rule inet %s %s meta nfproto ipv%s meta l4proto %s ct direction %s meta iifname %s%s"
+             " ct original %s saddr %s ct original proto-src %s ct original %s daddr %s"
+             " ct original proto-dst %s meta length >= 256 meta mark 0 ct mark 0" %
+             (TABLE, name, version, "tcp" if proto == 6 else "udp", lan_direction,
+              json.dumps(interface), wan_guard, family, src, sport, family, dst, dport))
+    connection_counter = " counter name " + name + "_up" if count_connection else ""
+    verdict = "%s counter name %s drop comment %s" % (connection_counter, DROPPED_UPLOAD,
+                                                    json.dumps(name + ":" + lan_direction))
+    growth_guard = ""
+    if growth_limits is not None:
+        reverse = "reply" if lan_direction == "original" else "original"
+        growth_guard = " ct %s bytes >= %d ct %s bytes <= %d" % (
+            lan_direction, growth_limits[0], reverse, growth_limits[1])
+    if handoff:
+        # Never renew a lease. A live proof has its own short fixed expiry.
+        reversal = " ct %s bytes <= %d" % (reverse, bursts[-1][1]) if bursts else ""
+        lines.append(guard + " ct id @%s_live" % name + reversal + verdict)
+        growth_guard = (("" if live else " ct id @pending_uploads") + growth_guard
+                        + " add @%s_live { ct id timeout %ss }" % (name, seconds))
+    lines.append(guard + growth_guard + verdict)
+    # The ordinary opening gate keeps its five-second deadline. Only the
+    # stricter burst gates can arm during the rest of a confirmed handoff.
+    for floor, ceiling in bursts:
+        extra = " ct %s bytes >= %d ct %s bytes <= %d" % (lan_direction, floor, reverse, ceiling)
+        if handoff:
+            extra += " add @%s_live { ct id timeout %ss }" % (name, seconds)
+        lines.append(guard + extra + verdict)
     lines.append("add element inet %s by_id { %s timeout %ss : jump %s }" % (TABLE, identifier, seconds, name))
     return "\n".join(lines) + "\n"
 
@@ -254,10 +494,12 @@ class Firewall:
         self.audit, self.wall = audit, wall
         self.serial = 0
         self.wan_scope = ()
+        self.growth_gate_supported = None
+        self.handoff_supported = None
         self.leases, self.probes, self.retired = {}, {}, {}
         self.ready = False
         self.last_cleanup = float("-inf")
-        self.error, self.warning = "", WARNING
+        self.error = ""
         self.pending_identity = False
         self.install_outcome = None
         self.attempt_chain = None
@@ -400,10 +642,12 @@ class Firewall:
                       "add chain inet %s forward { type filter hook forward priority %d; policy accept; }\n"
                       "add counter inet %s %s { comment %s; }\n"
                       "add counter inet %s %s { comment %s; }\n"
+                      "add set inet %s pending_uploads { typeof ct id; flags timeout; gc-interval 1s; size %s; }\n"
                       "add map inet %s by_id { typeof ct id : verdict; flags timeout; gc-interval 1s; size %s; comment %s; }\n"
                       "add rule inet %s forward ct id vmap @by_id comment %s\n") % (
                           TABLE, json.dumps(OWNER), TABLE, priority,
                           TABLE, DROPPED_UPLOAD, json.dumps(OWNER), TABLE, DROPPED_DOWNLOAD, json.dumps(OWNER),
+                          TABLE, MAX_LEASES,
                           TABLE, MAX_LEASES, json.dumps(OWNER), TABLE, json.dumps(OWNER))
             self.runner([self.nft, "-c", "-f", "-"], script)
             self._apply(script)
@@ -426,12 +670,17 @@ class Firewall:
             raise FirewallError("the candidate has no verified direct WAN route")
         dev = routes[0].get("dev")
         index = self.resolve_wan(dev) if isinstance(dev, str) and dev != interface else None
+        if (index is None and self.resolve_wan is physical_wan_ifindex and dev != interface
+                and isinstance(dev, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}', dev)):
+            # Only an ifindex already validated by the current WAN capability
+            # check is allowed. A device name alone never proves PPPoE.
+            index = _ppp_index(dev)
         if index not in self.wan_scope:
             raise FirewallError("the candidate does not use a verified direct WAN interface")
         return index
 
-    def install(self, row, seconds, now):
-        """Return a lease, or None during identity warmup/veto (see error).
+    def _stage(self, row, seconds, now):
+        """Prepare an exact lease and script, or decline during warmup/veto.
 
         All times are monotonic. Fresh growth in two kernel samples can satisfy
         the observation requirement. Every installation still resolves the
@@ -441,6 +690,11 @@ class Firewall:
         self.install_outcome = 'invalid_candidate'
         self.attempt_chain = None
         self.checked_upload = None
+        growth_limits = None
+        early = row.get('detection_path') == EARLY_PATH
+        live = extended_gate(row)
+        grouped = row.get('detection_path') == wave.PATH
+        handoff = early or live or grouped or row.get('detection_path') == HANDOFF_PATH
         started = time.monotonic()
         try:
             self.expire(now, cleanup=False)
@@ -452,7 +706,7 @@ class Firewall:
             if token in self.leases:
                 if self.leases[token]["state"] != "installed":
                     raise FirewallError("unverified lease awaits cleanup or kernel expiry")
-                return self.leases[token]
+                return self.leases[token], None
             if type(seconds) is not int or not 30 <= seconds <= 600:
                 raise FirewallError("block duration must be 30 to 600 seconds")
             observed = row.get("last_observed")
@@ -499,6 +753,46 @@ class Firewall:
             sampled_twice = (row.get("evidence_source") == "conntrack_fast"
                              and type(prior) in (int, float) and 0 < observed - prior <= MAX_POLL_GAP
                              and now - observed <= FRESH_SAMPLE_SECONDS)
+            if handoff:
+                deadline = observed + HANDOFF_LEASE_SECONDS if early else row.get('handoff_until')
+                self.pending_identity = True
+                staggered_growth = (row.get('threshold_basis') == STAGGERED
+                                    and row.get('latest_upload_bytes', 0) >= STAGGERED_PEER_UPLOAD)
+                if (early and not (sampled_twice or staggered_growth) or row.get('evidence_source') != 'conntrack_fast'
+                        or not wan_index or self.audit is None
+                        or self.handoff_supported is False or type(deadline) not in (int, float)
+                        or not math.isfinite(deadline) or deadline - now < 1
+                        or live and deadline > now + LIVE_SECONDS):
+                    self.install_outcome = 'handoff_unavailable'
+                    self.error = self.install_outcome
+                    return None
+                if not grouped and sum(bool(l.get('handoff_gate')) and l['mac'] == mac for l in self.leases.values()) >= MAX_DEVICE_LEASES // 2:
+                    self.install_outcome = 'handoff_capacity'
+                    self.error = self.install_outcome
+                    return None
+                growth_limits = handoff_growth_limits(row, resolved)
+                if growth_limits is None:
+                    self.install_outcome = 'handoff_direction_or_evidence_changed'
+                    self.error = self.install_outcome
+                    return None
+                seconds = min(seconds, LIVE_LEASE_SECONDS if live else HANDOFF_LEASE_SECONDS, int(deadline - now))
+                if grouped:
+                    seconds = min(seconds, wave.WINDOW)
+                self.pending_identity = False
+                sampled_twice = True  # Authorizes only the kernel's conditional uplink test.
+            elif row.get('evidence_source') == 'conntrack_fast' and row.get('detection_path') == CONTINUING_PATH:
+                reason = recheck_short_upload(row, resolved, sampled_twice)
+                if (reason == 'awaiting_upload_growth' and wan_index and self.audit is not None
+                        and self.growth_gate_supported is not False):
+                    growth_limits = packet_growth_limits(row, resolved)
+                if reason and growth_limits is None:
+                    self.pending_identity = True
+                    self.install_outcome = reason
+                    self.error = reason
+                    return None
+                # A flat GET authorizes only a conditional uplink rule. It
+                # cannot drop a packet until the kernel sees the next growth.
+                sampled_twice = True
             if not sampled_twice:
                 if previous is None or previous[0] != fingerprint:
                     if len(self.probes) >= MAX_LEASES:
@@ -520,9 +814,32 @@ class Firewall:
                 raise FirewallError("candidate observation became stale during identity checks")
             self.serial += 1
             name = lease_chain(token, identifier, self.serial)
+            if growth_limits is not None and not handoff:
+                seconds = GROWTH_GATE_SECONDS
             self.attempt_chain = name
+            bursts = burst_limits(row, resolved, growth_limits) if wan_index and self.audit is not None else ()
             script = lease_script(name, interface, original, identifier, seconds, lan_direction, wan_index,
-                                  count_connection=self.audit is not None)
+                                  count_connection=self.audit is not None, growth_limits=growth_limits,
+                                  handoff=handoff, live=live, bursts=bursts)
+            support = self.handoff_supported if handoff else self.growth_gate_supported
+            if growth_limits is not None and support is None:
+                # Fail back to a fresh userspace GET if this kernel cannot
+                # compile directional accounting. The check cannot install rules.
+                try:
+                    self.runner([self.nft, "-c", "-f", "-"], script)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    if handoff:
+                        self.handoff_supported = False
+                    else:
+                        self.growth_gate_supported = False
+                    self.pending_identity = True
+                    self.install_outcome = 'awaiting_upload_growth'
+                    self.error = 'packet_growth_check_unavailable'
+                    return None
+                if handoff:
+                    self.handoff_supported = True
+                else:
+                    self.growth_gate_supported = True
             lease = {"id": token, "mac": mac, "expires": now + seconds, "score": row.get("score", 0),
                      "state": "installed", "key": key, "chain": name, "interface": interface,
                      "ct_id": identifier, "lan_direction": lan_direction, "ip": identity[2], "peer": identity[4],
@@ -530,36 +847,104 @@ class Firewall:
                      "protocol": row.get("protocol", "")}
             if self.audit is not None:
                 lease.update(submitted_at=self.wall(), drop_zero={}, drop_first=set(), drop_last={}, drop_final=False)
-            try:
-                self.install_outcome = 'kernel_write_failed'
-                self._apply(script)
-                lease["expires"] = now + seconds + math.ceil(time.monotonic() - started)
-                self.install_outcome = 'kernel_verification_failed'
-                if not has_element(self._json("list", "map", "inet", TABLE, "by_id"), name, identifier):
-                    raise FirewallError("kernel lease readback did not match the exact connection")
-            except Exception:
-                # A timeout can lose the acknowledgement after commit.
-                lease["expires"] = now + seconds + math.ceil(time.monotonic() - started)
-                if not self._rollback(lease):
-                    self.install_outcome = 'rollback_pending'
-                    lease["state"] = "unverified_cleanup_pending"
-                    self.leases[token] = lease
-                    if self.audit is not None:
-                        self.audit('rollback_pending', self.wall(), lease, reason=self.install_outcome)
-                    raise FirewallError("lease verification and rollback failed; kernel TTL still bounds expiry") from None
-                raise
-            self.leases[token] = lease
-            self.probes.pop(token, None)
-            self.error = ""
-            self.install_outcome = 'installed'
-            if self.audit is not None:
-                self.audit('lease_installed', self.wall(), lease, connection_upload_bytes_at_check=self.checked_upload,
-                           submitted_at=round(lease['submitted_at'], 3))
-            return lease
+            if growth_limits is not None:
+                lease['packet_growth'] = dict(min_upload=growth_limits[0], max_download=growth_limits[1],
+                                              seconds=seconds)
+                if bursts:
+                    lease['packet_growth'].update(burst_limits=bursts, burst_seconds=seconds)
+                if handoff:
+                    lease['handoff_gate'] = True
+                    lease['packet_growth']['arm_seconds'] = seconds if live else min(seconds, GROWTH_GATE_SECONDS)
+            lease.update(checked_upload=self.checked_upload, checked_download=resolved.get('download_bytes'))
+            if grouped:
+                lease.update(wave=row['cohort'], scope=row['scope'], wave_peers=frozenset(row['_support']),
+                             derived=bool(row.get('anchor_lease')))
+            return lease, script
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.error = str(error)[:240]
             self.checked_at = float("-inf")
             return None
+
+    def _commit(self, plans, started):
+        """Submit one bounded transaction and check every returned verdict."""
+        script = ''.join(text for _, text in plans)
+        if len(script.encode()) > MAX_SCRIPT_BYTES:
+            self.install_outcome = 'batch_size'
+            return False
+        for lease, _ in plans:
+            lease['submitted_at'] = self.wall()
+        try:
+            self.install_outcome = 'kernel_write_failed'
+            self._apply(script)
+            self.install_outcome = 'kernel_verification_failed'
+            document = self._json('list', 'map', 'inet', TABLE, 'by_id')
+            if not all(has_element(document, l['chain'], l['ct_id']) for l, _ in plans):
+                raise FirewallError('kernel lease readback did not match the exact connection')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            # A timeout may follow a commit. Undo *every* entry, including
+            # those already verified, and keep uncertain IDs out of scoring.
+            self.error = str(exc)[:240]
+            self.checked_at = float('-inf')
+            for lease, _ in plans:
+                lease['expires'] += math.ceil(time.monotonic() - started)
+                if not self._rollback(lease):
+                    self.install_outcome = 'rollback_pending'
+                    self.error = 'lease verification and rollback failed; kernel TTL still bounds expiry'
+                    lease['state'] = 'unverified_cleanup_pending'
+                    self.leases[lease['id']] = lease
+                    if self.audit is not None:
+                        self.audit('rollback_pending', self.wall(), lease, reason=self.install_outcome)
+            return False
+        self.error, self.install_outcome = '', 'installed'
+        for lease, _ in plans:
+            lease['expires'] += math.ceil(time.monotonic() - started)
+            self.leases[lease['id']] = lease
+            self.probes.pop(lease['id'], None)
+            if self.audit is not None:
+                self.audit('lease_installed', self.wall(), lease, connection_upload_bytes_at_check=lease['checked_upload'],
+                           connection_download_bytes_at_check=lease['checked_download'], upload_only=True,
+                           lan_direction=lease['lan_direction'], submitted_at=round(lease['submitted_at'], 3),
+                           **({'packet_growth':lease['packet_growth']} if 'packet_growth' in lease else {}))
+        return True
+
+    def install(self, row, seconds, now):
+        if row.get('detection_path') == wave.PATH:
+            return None
+        started = time.monotonic()
+        plan = self._stage(row, seconds, now)
+        if plan and (plan[1] is None or self._commit([plan], started)):
+            return plan[0]
+        return None
+
+    def install_wave(self, rows, seconds, now, current):
+        """Only individual, verified direct-WAN identities enter the batch."""
+        if not rows or len(rows) > wave.BATCH or not self.audit or not current():
+            return []
+        self.expire(now, cleanup=False)
+        scope = wave.scope(rows[0])
+        count = sum(l['mac'] == scope[1] for l in self.leases.values())
+        active = sum(l['mac'] == scope[1] and 'wave' in l for l in self.leases.values())
+        if (count + len(rows) > MAX_DEVICE_LEASES or active + len(rows) > MAX_WAVE_LEASES
+                or len(self.leases) + len(self.retired) + len(rows) > MAX_LEASES
+                or len({r['ct_id'] for r in rows}) != len(rows)
+                or len({r['id'] for r in rows}) != len(rows)):
+            self.install_outcome = 'batch_capacity'
+            return []
+        started = time.monotonic()
+        plans = []
+        for row in rows:
+            if (row.get('detection_path') != wave.PATH or wave.scope(row) != scope
+                    or row.get('closed') or row['id'] in self.leases or not current()):
+                self.install_outcome = 'batch_invalidated'
+                return []
+            plan = self._stage(row, seconds, now)
+            if not plan or not plan[1]:
+                return []
+            plans.append(plan)
+        if not current() or now + time.monotonic() - started - min(r['last_observed'] for r in rows) > wave.MAX_SAMPLE_GAP:
+            self.install_outcome = 'batch_stale'
+            return []
+        return [l for l, _ in plans] if self._commit(plans, started) else []
 
     def _rollback(self, lease):
         try:
@@ -630,11 +1015,13 @@ class Firewall:
         if self.audit is not None and any(not lease['drop_final'] for lease in self.retired.values()):
             self.sample_drops()
         lines = []
-        # A chain and both counter deletions take 219 bytes per lease.
-        chains = list(self.retired)[:18 if self.audit is not None else 32]
+        # Keep cleanup chunks small even with one private trigger set per ID.
+        chains = list(self.retired)[:14 if self.audit is not None else 32]
         for chain in chains:
             if not self.retired[chain]['detached']:
                 lines.append('delete chain inet %s %s\n' % (TABLE, chain))
+            if self.retired[chain].get('handoff_gate'):
+                lines.append('delete set inet %s %s_live\n' % (TABLE, chain))
             if self.audit is not None:
                 lines.extend('delete counter inet %s %s%s\n' % (TABLE, chain, suffix) for suffix in ('_up', '_down'))
         try:
@@ -645,7 +1032,7 @@ class Firewall:
             # An unacknowledged transaction may never have created the chain
             # or its counters. Reconcile once using the bounded owned table.
             records = objects(self._json('-t', 'list', 'table', 'inet', TABLE))
-            names = {obj[kind].get('name') for obj in records for kind in ('counter', 'chain') if kind in obj}
+            names = {obj[kind].get('name') for obj in records for kind in ('counter', 'chain', 'set') if kind in obj}
             remaining = [line for line in lines if line.split()[-1] in names]
             if remaining:
                 self._apply(''.join(remaining))

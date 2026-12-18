@@ -91,13 +91,23 @@ assert(coverageColumns[1].attrs['aria-label'].includes('Download 0 B'));
 assert(coverageColumns[2].attrs['aria-label'].includes('Partial observation'));
 assert(coverageUi.root.querySelectorAll('path').every(path=>path.attrs['stroke-dasharray']==='4 4'));
 assert(coverageColumns[2].attrs['aria-label'].includes('Upload 25 B'));
-assert(text(coverageUi.root.querySelector('.ns-trend-scope')).includes('Totals and rankings use the time range selected above'));
+assert(text(coverageUi.root.querySelector('.ns-trend-scope')).includes('Per minute'));
+assert(text(coverageUi.root.querySelector('.ns-hour-window')).includes('Totals and rankings · All retained records'));
+assert(text(coverageUi.root.querySelector('#ns-trend-window')).includes('Last 60 minutes · chart only'));
 assert(text(coverageUi.root.querySelector('.ns-minute-coverage')).includes('unknown traffic, not zero'));
 coverageColumns[0].attrs.click();
 assert(text(coverageUi.root.querySelector('.ns-trend-selection')).includes('No observation'));
 const unavailable=setup({...coverageData,minute_history_available:false,timeline:[]},{},{locale:'en'}).root;
 assert(text(unavailable.querySelector('.ns-minute-history')).includes('earlier minutes cannot be reconstructed'));
 assert.equal(unavailable.querySelector('.ns-trend-down'),null);
+const issues=setup({...coverageData,timeline:[
+ {bucket:start,download:7,upload:90,issue:'unattributed',coverage:'unattributed',covered:true},
+ {bucket:start+60,download:13,upload:40,coverage:'complete',covered:true}
+]},{},{locale:'en'}).root;
+assert(text(issues.querySelector('.ns-minute-quality')).includes('Some traffic has no device match'));
+assert(!issues.querySelector('.ns-minute-coverage'));
+assert(issues.querySelectorAll('path').every(path=>path.attrs['stroke-dasharray']==='none'));
+assert(issues.querySelector('.ns-trend-group').attrs.title.includes('Some traffic has no device match'));
 const connectionUi=setup(base(),{},{locale:'en'});
 assert.equal(text(connectionUi.root.querySelector('#ns-sort').children.find(option=>option.attrs.value==='flows')),'Hourly active connections');
 connectionUi.view.sortSelect.value='flows';connectionUi.view.paint();
@@ -131,8 +141,7 @@ const view = new Function('view','rpc','dom','poll','L','E','_',source)(
  await view.load();
  assert.equal(args[0],0);
  assert.equal(args[10],'recent');
- // The chart window is independent of totals, device and application filters;
- // it survives periodic paints without replacing a choice with server data.
+ // Changing the chart alone keeps report filters and pagination intact.
  const chartQueries=[];
  const controlled=setup({...coverageData,device_choices:[{mac:'AA:01',name:'Phone'}]},
   {summary:(...query)=>{chartQueries.push(query);return {...coverageData,hours:query[0],device:query[1],
@@ -148,11 +157,44 @@ const view = new Function('view','rpc','dom','poll','L','E','_',source)(
  assert.deepEqual(chartQueries.at(-1).slice(7),['protocol','example','protocol:tls','range']);
  controlled.view.paint();
  assert.equal(controlled.root.querySelector('#ns-trend-window').value,'range');
- control=controlled.root.querySelector('#ns-trend-window');control.value='recent';
- await control.attrs.change({target:control});
- assert.equal(chartQueries.at(-1)[10],'recent');
- assert(text(controlled.root.querySelector('.ns-trend-fallback')).includes('filters use hourly curves'));
- assert.equal(controlled.root.querySelector('.ns-trend-scope'),null);
+ control=controlled.root.querySelector('#ns-trend-window');
+ assert(control.disabled);
+ assert(text(control.children[0]).includes('Follow report · Last 24 hours'));
+ assert(text(controlled.root.querySelector('.ns-trend-fallback')).includes('only support hourly data'));
+ const periodQueries=[];
+ const rangeUi=setup(coverageData,{summary:(...args)=>{
+  periodQueries.push(args);
+  const [hours]=args;
+  return {...coverageData,hours,range_start:hours===1?start+60:start-(hours-1)*3600,range_end:start+180,
+   timeline_source:args[10]==='recent'?'device_minutes':'hourly',
+   timeline_resolution_seconds:args[10]==='recent'?60:3600};
+ }},{locale:'zh-Hans'});
+ const period=rangeUi.root.querySelector('#ns-hours');
+ period.value='24';await period.attrs.change();
+ const chart=()=>rangeUi.root.querySelector('#ns-trend-window');
+ assert.equal(periodQueries.at(-1)[10],'range');
+ assert.equal(chart().value,'range');
+ assert(text(chart().children[0]).includes('跟随统计时段 · 最近24小时'));
+ assert(text(rangeUi.root.querySelector('.ns-hour-window')).includes('总量与排行 · 最近24小时'));
+ assert(text(rangeUi.root.querySelector('.ns-trend-scope')).includes('每小时'));
+ chart().value='recent';await chart().attrs.change({target:chart()});
+ assert.equal(periodQueries.at(-1)[0],24);
+ assert.equal(periodQueries.at(-1)[10],'recent');
+ assert.equal(chart().value,'recent');
+ period.value='1';await period.attrs.change();
+ assert.equal(chart().value,'range');
+ assert.equal(periodQueries.at(-1)[10],'recent');
+ assert.equal(rangeUi.root.querySelectorAll('.ns-trend-group').length,2);
+ assert(!rangeUi.root.querySelector('.ns-trend-gap'));
+ assert(rangeUi.root.querySelector('.ns-minute-coverage'));
+ assert.equal(rangeUi.view.currentData.timeline.length,3);
+ assert(text(chart().children[0]).includes('本小时'));
+ await rangeUi.view.refresh();
+ assert.equal(chart().value,'range');
+ assert.equal(rangeUi.root.querySelectorAll('.ns-trend-group').length,2);
+ const archiveUi=setup({...coverageData,hours:0,history_compacted:true},{},{locale:'zh-Hant'});
+ assert(text(archiveUi.root.querySelector('#ns-trend-window')).includes('全部保留明細'));
+ assert(text(archiveUi.root.querySelector('.ns-hour-window')).includes('全部保留紀錄'));
  assert(!source.includes('最多7天'));
  assert(!source.includes('展开查看设备与网站'));
  assert(!source.includes('点击一项，查看对应设备和访问目标'));

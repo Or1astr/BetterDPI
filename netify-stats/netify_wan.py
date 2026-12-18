@@ -45,25 +45,73 @@ def _ip(value):
         return ''
 
 
+def record_skip(stats, reason, upload, download):
+    # Rejected reports include repeats. These volumes are never added to totals.
+    for suffix, value in (('', 1), ('_upload', upload), ('_download', download)):
+        key = reason + suffix
+        stats[key] = stats.get(key, 0) + value
+
+
+def checked_delta(previous, birth, total, seen, size):
+    '''One cumulative-counter contract for LAN and WAN socket deltas.'''
+    if seen and birth and seen < birth:
+        return 'counter_regressions', 0
+    if total is not None and total < size:
+        raise ValueError('Delta exceeds cumulative bytes')
+    if not previous:
+        return '', 0
+    old_birth, old_total, old_seen = previous
+    if birth and old_birth and birth != old_birth:
+        return ('counter_regressions' if birth < old_birth else ''), 0
+    if seen and old_seen and seen < old_seen:
+        return 'counter_regressions', 0
+    if total is None:
+        return '', 0
+    if total == old_total:
+        return 'duplicates', 0
+    if total < old_total:
+        return 'counter_regressions', 0
+    if total-old_total < size:
+        return 'overlapping_events', 0
+    return '', total-old_total-size
+
+
+def activity_time(arrival, previous, birth, total, seen, size, stats):
+    '''Backdate only when the entire increment fits one minute.'''
+    if not seen or seen//60000 >= arrival//60:
+        return arrival
+    same = previous and birth and previous[0] == birth
+    start = previous[2] if same and total is not None and total-previous[1] == size else (
+        birth if birth and total == size else 0)
+    certain = (start and start <= seen and start//60000 == seen//60000
+               and 0 <= arrival-seen//1000 <= MAX_REPORT_AGE)
+    key = 'time_corrected' if certain else 'time_uncertain'
+    stats[key] = stats.get(key, 0) + 1
+    stats[key+'_bytes'] = stats.get(key+'_bytes', 0) + size
+    return seen//1000 if certain else arrival
+
+
 class WanAccounting:
     def __init__(self, db, attribution):
         self.db, self.attribution = db, attribution
         self.metadata = OrderedDict()
+        self.missing = OrderedDict()
+        self.closed = OrderedDict()
         self.cursor_count = 0
         self.evicted = {}
         self.last_guard_hour = 0
-        self.stats = dict(events=0, duplicates=0, counter_regressions=0,
+        self.stats = dict(events=0, recovered_metadata=0, duplicates=0, counter_regressions=0,
                           overlapping_events=0, missing_delta_bytes=0,
                           no_cumulative_events=0, metadata_evictions=0,
                           cursor_evictions=0, capacity_omitted_events=0, stale_events=0, clock_events=0, delayed_events=0, max_report_delay_seconds=0, last_event=0)
         # The collector already uses file-backed TEMP and a 256 KiB page cache.
         db.execute('''CREATE TEMP TABLE wan_cursors (
             interface TEXT NOT NULL,digest TEXT NOT NULL,birth INTEGER NOT NULL,
-            total INTEGER NOT NULL,updated INTEGER NOT NULL,
+            total INTEGER NOT NULL,updated INTEGER NOT NULL,seen INTEGER NOT NULL,
             PRIMARY KEY(interface,digest)) WITHOUT ROWID''')
         db.execute('CREATE INDEX temp.wan_cursor_age ON wan_cursors(updated)')
 
-    def evicted_identity(self, interface, digest, now, mark=False):
+    def evicted_identity(self, interface, digest, now, mark=False, birth=0):
         # Four hourly Bloom filters have no false negatives for evicted guards
         # within the accepted report window. Expired reports are rejected
         # separately, so memory remains bounded without allowing old replays.
@@ -73,16 +121,21 @@ class WanAccounting:
         for old in tuple(self.evicted):
             if old < hour-3:
                 del self.evicted[old]
-        raw = hashlib.blake2b((interface+'\0'+digest).encode(),digest_size=12).digest()
-        positions = [int.from_bytes(raw[i:i+4],'little') % (8*65536) for i in (0,4,8)]
-        seen = any(all(bits[p//8] & (1 << (p%8)) for p in positions) for bits in self.evicted.values())
-        if mark:
-            if hour not in self.evicted:
-                self.evicted[hour] = bytearray(65536)
-            bits = self.evicted[hour]
-            for position in positions:
-                bits[position//8] |= 1 << (position%8)
-        return seen
+        # Unknown births conflict with every generation. A verified new
+        # connection may reuse a digest without inheriting the old guard.
+        identities = ('any', birth) if mark else ((birth, 0) if birth else ('any',))
+        for generation in identities:
+            raw = hashlib.blake2b((interface+'\0'+digest+'\0'+str(generation)).encode(),digest_size=12).digest()
+            positions = [int.from_bytes(raw[i:i+4],'little') % (8*131072) for i in (0,4,8)]
+            if mark:
+                if hour not in self.evicted:
+                    self.evicted[hour] = bytearray(131072)
+                bits = self.evicted[hour]
+                for position in positions:
+                    bits[position//8] |= 1 << (position%8)
+            elif any(all(bits[p//8] & (1 << (p%8)) for p in positions) for bits in self.evicted.values()):
+                return True
+        return False
 
     def update_metadata(self, message):
         self.attribution.want_egress = True
@@ -111,10 +164,33 @@ class WanAccounting:
             old.update(kept)
             kept = old
         self.metadata[key] = kept
+        if kept.get('ip_protocol') == 6 and kept.get('other_type') == 'remote':
+            self.attribution.owner_requested = True
+        self.missing.pop(key, None)
         self.metadata.move_to_end(key)
+        self.closed.pop(key, None)
+        if len(self.metadata) > METADATA_LIMIT and self.closed:
+            self.metadata.pop(self.closed.popitem(last=False)[0], None)
+            self.stats['closed_evictions'] = self.stats.get('closed_evictions', 0)+1
         if len(self.metadata) > METADATA_LIMIT:
             self.metadata.popitem(last=False)
             self.stats['metadata_evictions'] += 1
+
+    def recover(self, interface, flow, now):
+        """Restore labels on live WAN flows after reconnect, never import bytes."""
+        if not isinstance(flow, dict) or not isinstance(flow.get('digest'), str):
+            return
+        key = (interface, flow['digest'])
+        report = self.missing.get(key)
+        birth, seen = flow.get('first_seen_at'), flow.get('last_seen_at')
+        if (report is None or type(birth) is not int or type(seen) is not int
+                or not 0 < birth <= report or not birth <= seen <= (now+5)*1000
+                or abs(seen-report) > 60000 or report < (now-90)*1000
+                or flow.get('other_type') != 'remote'):
+            return
+        self.update_metadata(dict(interface=interface, flow=flow))
+        if key in self.metadata:
+            self.stats['recovered_metadata'] += 1
 
     def classify(self, metadata):
         if not metadata:
@@ -131,6 +207,8 @@ class WanAccounting:
             return category, 'socket:'+owner, '', peer, protocol
         if client:
             return 'forwarded', 'conntrack_lan_tuple', client[1], peer, protocol
+        if self.attribution.router_origin(metadata):
+            return 'router', 'conntrack_local_tuple', '', peer, protocol
         return 'unattributed', 'ownership_unconfirmed', '', peer, protocol
 
     def add_stats(self, message, now=None):
@@ -140,6 +218,8 @@ class WanAccounting:
         if not isinstance(interface, str) or not interface or len(interface) > 64 or not isinstance(digest, str) or not digest or len(digest) > 128:
             raise ValueError('Invalid WAN event identity')
         upload, download = _counter(flow.get('local_bytes', 0)), _counter(flow.get('other_bytes', 0))
+        if message.get('type') == 'flow_purge' and (interface, digest) in self.metadata:
+            self.closed[(interface, digest)] = None
         if upload+download == 0:
             return
         now = int(time.time()) if now is None else now
@@ -149,78 +229,61 @@ class WanAccounting:
         birth = metadata.get('first_seen_at', 0)
         report_seen = flow.get('last_seen_at')
         if not isinstance(report_seen,int) or isinstance(report_seen,bool) or report_seen < 0 or report_seen > (now+5)*1000:
-            self.stats['clock_events'] += 1
+            record_skip(self.stats, 'clock_events', upload, download)
             return
         if report_seen < (now-MAX_REPORT_AGE)*1000:
-            self.stats['stale_events'] += 1
+            record_skip(self.stats, 'stale_events', upload, download)
             return
-        if birth and isinstance(report_seen, int) and not isinstance(report_seen, bool) and report_seen < birth:
-            self.stats['counter_regressions'] += 1
+        if birth and (report_seen < birth or flow.get('first_seen_at', birth) != birth):
+            record_skip(self.stats, 'counter_regressions', upload, download)
             return
         cumulative = flow.get('total_bytes')
-        previous = None
-        gap = 0
-        if cumulative is not None:
-            cumulative = _counter(cumulative)
-            if cumulative < upload+download:
-                raise ValueError('WAN delta exceeds cumulative bytes')
-            previous = self.db.execute('SELECT birth,total FROM temp.wan_cursors WHERE interface=? AND digest=?',
-                                       (interface,digest)).fetchone()
-            if previous is None and self.evicted_identity(interface,digest,now):
-                self.stats['capacity_omitted_events'] += 1
-                return
-            if previous:
-                old_birth, old_total = previous
-                if birth and old_birth and birth < old_birth:
-                    self.stats['counter_regressions'] += 1
-                    return
-                new_connection = birth and old_birth and birth > old_birth
-                if not new_connection:
-                    if cumulative == old_total:
-                        self.stats['duplicates'] += 1
-                        return
-                    if cumulative < old_total:
-                        self.stats['counter_regressions'] += 1
-                        return
-                    delta = cumulative-old_total
-                    if delta < upload+download:
-                        # Do not guess the direction of an overlapping part.
-                        self.stats['overlapping_events'] += 1
-                        return
-                    gap = delta-upload-download
-        else:
-            # Unsupported event formats cannot be checked for replay safely.
-            # Prefer a visible omission to potentially inflating WAN totals.
-            self.stats['no_cumulative_events'] += 1
+        if cumulative is None:
+            # Without a cumulative counter this event cannot be checked for replay.
+            record_skip(self.stats, 'no_cumulative_events', upload, download)
             return
+        cumulative = _counter(cumulative)
+        if cumulative < upload+download:
+            raise ValueError('WAN delta exceeds cumulative bytes')
+        previous = self.db.execute('SELECT birth,total,seen FROM temp.wan_cursors WHERE interface=? AND digest=?',
+                                   (interface,digest)).fetchone()
+        if previous is None and self.evicted_identity(interface,digest,now,birth=birth):
+            record_skip(self.stats, 'capacity_omitted_events', upload, download)
+            return
+        reason, gap = checked_delta(previous, birth, cumulative, report_seen, upload+download)
+        if reason:
+            record_skip(self.stats, reason, upload, download)
+            return
+        when = activity_time(now, previous, birth, cumulative, report_seen, upload+download, self.stats)
+        if not metadata and message.get('type') == 'flow_stats':
+            key = (interface, digest)
+            self.missing[key] = report_seen
+            self.missing.move_to_end(key)
+            if len(self.missing) > 512:
+                self.missing.popitem(last=False)
         category,evidence,device,peer,protocol = self.classify(metadata)
-        seen = flow.get('last_seen_at', 0)
-        seen = seen//1000 if isinstance(seen,int) and not isinstance(seen,bool) and 0 <= seen <= 2**63-1 else 0
+        seen = report_seen//1000 if report_seen <= 2**63-1 else 0
         # Atomically advance the duplicate guard only when the ledger write
         # succeeds. Do not use this table to amend or synthesize LAN counters.
         if not self.db.in_transaction:
             self.db.execute('BEGIN IMMEDIATE')
         self.db.execute('SAVEPOINT wan_delta')
+        evictions = ()
         try:
             self.db.execute('''INSERT INTO wan_hourly VALUES (?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(bucket,interface,category,evidence,device,peer,protocol) DO UPDATE SET
                 upload=upload+excluded.upload,download=download+excluded.download,
                 events=events+1,reported_seen=MAX(reported_seen,excluded.reported_seen)''',
-                (now//3600*3600,interface,category,evidence,device,peer,protocol,upload,download,1,seen))
-            if cumulative is not None:
-                if previous is None and self.cursor_count >= CURSOR_LIMIT:
-                    for old_interface, old_digest in self.db.execute(
-                            'SELECT interface,digest FROM temp.wan_cursors ORDER BY updated LIMIT 256'):
-                        self.evicted_identity(old_interface,old_digest,now,mark=True)
-                    removed = self.db.execute('''DELETE FROM temp.wan_cursors WHERE (interface,digest) IN (
-                        SELECT interface,digest FROM temp.wan_cursors ORDER BY updated LIMIT 256)''').rowcount
-                    self.cursor_count -= removed
-                    self.stats['cursor_evictions'] += removed
-                self.db.execute('''INSERT INTO temp.wan_cursors VALUES (?,?,?,?,?)
-                    ON CONFLICT(interface,digest) DO UPDATE SET birth=MAX(birth,excluded.birth),
-                    total=excluded.total,updated=excluded.updated''', (interface,digest,birth,cumulative,now))
-                if previous is None:
-                    self.cursor_count += 1
+                (when//3600*3600,interface,category,evidence,device,peer,protocol,upload,download,1,seen))
+            if previous is None and self.cursor_count >= CURSOR_LIMIT:
+                evictions = self.db.execute('''SELECT interface,digest,birth FROM temp.wan_cursors
+                    ORDER BY updated LIMIT 256''').fetchall()
+                self.db.executemany('DELETE FROM temp.wan_cursors WHERE interface=? AND digest=?',
+                                    (row[:2] for row in evictions))
+            self.db.execute('''INSERT INTO temp.wan_cursors VALUES (?,?,?,?,?,?)
+                ON CONFLICT(interface,digest) DO UPDATE SET birth=MAX(birth,excluded.birth),
+                total=excluded.total,updated=excluded.updated,seen=excluded.seen''',
+                (interface,digest,birth,cumulative,now-(180 if message.get('type')=='flow_purge' else 0),report_seen))
             self.db.execute('RELEASE wan_delta')
         except Exception:
             if self.db.in_transaction:
@@ -228,6 +291,10 @@ class WanAccounting:
                 self.db.execute('RELEASE wan_delta')
             self.cursor_count = self.db.execute('SELECT COUNT(*) FROM temp.wan_cursors').fetchone()[0]
             raise
+        self.cursor_count += int(previous is None) - len(evictions)
+        self.stats['cursor_evictions'] += len(evictions)
+        for old_interface, old_digest, old_birth in evictions:
+            self.evicted_identity(old_interface, old_digest, now, mark=True, birth=old_birth)
         self.stats['missing_delta_bytes'] += gap
         delay = max(0, now-report_seen//1000)
         self.stats['max_report_delay_seconds'] = max(self.stats['max_report_delay_seconds'],delay)
@@ -278,6 +345,10 @@ def query_wan(db, start, end, now):
         item['download'] += down
         item['events'] += events
         counts = item['categories'][category]
+        if evidence == 'conntrack_local_tuple':
+            local = item.setdefault('router_unidentified', dict(upload=0,download=0))
+            local['upload'] += up
+            local['download'] += down
         counts['upload'] += up
         counts['download'] += down
         item['archived'] |= archived

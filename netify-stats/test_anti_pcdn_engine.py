@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent / 'features'))
 from anti_pcdn import engine
 from anti_pcdn.engine import Engine
 from anti_pcdn.scoring import KIB, MIB, score
+from netify_classify import PROTOCOL_ALIASES
 
 BASE = 1800000000
 MAC = '02:11:22:33:44:55'
@@ -53,6 +54,18 @@ class Stream:
 
 
 class ScoringTests(unittest.TestCase):
+    def test_every_reported_vpn_and_explicit_proxy_label_guards_the_connection(self):
+        stream = Stream()
+        labels = [(name, 'protected_transport') for name in PROTOCOL_ALIASES['vpn']]
+        labels += [(name, 'protected_transport') for name in ('VPN', 'NETIFY.IKEv2', 'IPsec-ESP')]
+        labels += [(name, 'unsupported_proxy') for name in ('HTTP_PROXY', 'HTTP CONNECT', 'netify.SOCKS5', 'Shadowsocks')]
+        for index, (label, guard) in enumerate(labels):
+            for field in ('detected_protocol_name', 'detected_application_name'):
+                with self.subTest(label=label, field=field):
+                    number = 2 * index + int(field == 'detected_application_name')
+                    stream.metadata(number, **{field: label})
+                    self.assertIn(guard, stream.engine.flows[('br-lan', str(number))].guards)
+
     def test_fanout_cap_rewards_large_counts_without_overweighting_ordinary_fanout(self):
         weights = dict(engine.validate({})['weights'], fanout=40, domain=5)
         for peers, expected in ((0, 0), (19, 0), (20, 25), (39, 25),
@@ -635,8 +648,8 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(row['decision'], 'observe')
         self.assertIn('not_uploading', row['guards'])
 
-    def test_udp_stun_quic_are_neutral_but_known_vpn_is_guarded(self):
-        for protocol in ('UDP', 'STUN', 'QUIC'):
+    def test_udp_quic_are_neutral_but_known_vpn_is_guarded(self):
+        for protocol in ('UDP', 'QUIC'):
             with self.subTest(protocol=protocol):
                 self.assertTrue(all(row['decision'] == 'block' for row in
                                     Stream().populate(detected_protocol_name=protocol)))
@@ -646,6 +659,17 @@ class ObserverTests(unittest.TestCase):
         row = next(row for row in stream.engine.candidates(330) if row['peer'] == '11.0.0.1')
         self.assertIn('protected_transport', row['guards'])
         self.assertEqual(row['decision'], 'observe')
+
+    def test_explicit_media_and_call_setup_are_protected_even_during_large_uploads(self):
+        for label in ('RTP', 'RTCP', 'SRTP', 'STUN', 'TURN', 'WebRTC', 'netify.apple-facetime',
+                      'DTLS-SRTP', 'netify.zoom', 'SIP', 'netify.microsoft-teams'):
+            with self.subTest(label=label):
+                s = Stream(threshold=1)
+                for n in range(8):
+                    s.metadata(n, detected_protocol_name=label)
+                    s.event(n, up=MIB, down=KIB)
+                self.assertTrue(all('protected_transport' in r['guards'] for r in s.engine.fast_metadata(10)))
+                self.assertFalse(any(r['decision'] == 'block' for r in s.engine.candidates(10)))
 
     def test_allowlist_is_authoritative_and_matching_respects_domain_boundaries(self):
         rows = Stream(allow_devices=[MAC]).populate()

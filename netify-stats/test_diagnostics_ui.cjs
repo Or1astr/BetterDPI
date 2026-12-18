@@ -58,17 +58,34 @@ for (const locale of ['en','zh-Hans','zh-Hant']) {
    details:[{category:'tunnel',evidence:'observed_vpn_protocol',peer:'192.0.2.1',upload:100,download:200}],
    hours:[{bucket:1792886400,upload:100,download:200,residual_upload:50,residual_download:-20}]}],
   tunnels:[{name:'tailscale0',kind:'tun',upload:100,download:200}],
-  collector:{wan:{duplicates:1,capacity_omitted_events:2,cursor_evictions:2}}};
+  collector:{wan:{duplicates:1,capacity_omitted_events:2,capacity_omitted_events_upload:8192,cursor_evictions:2},
+   lan_meter:{tunnel_recovered_download:32768,tunnel_pending:3},connection_events:{subscribed:true,forward_hits:5}}};
  const panel=setup(fixture,{}, {locale}).root;
+ assert(text(panel.querySelector('.ns-accounting-ledger')).includes('WAN DPI'));
+ assert(text(panel.querySelector('.ns-meter-health')).includes('↑ 8.00 KiB'));
+ assert(text(panel.querySelector('.ns-meter-health')).includes('↓ 32.0 KiB'));
  assert(panel.querySelector('.ns-wan-accounting'));
  assert(panel.querySelector('.ns-tunnel-accounting'));
+ assert(text(panel.querySelector('.ns-tunnel-row')).includes('tailscale0'));
+ assert(text(panel.querySelector('.ns-tunnel-row')).includes('100 B'));
+ assert(text(panel.querySelector('.ns-tunnel-row')).includes('200 B'));
  assert(panel.querySelector('.ns-device-vpn'));
  assert(panel.querySelector('.ns-hour-window'));
  assert(text(panel.querySelector('.ns-wan-residual')).includes('−20 B'));
  assert.equal(fixture.total.upload,100);
  const filtered=setup({...fixture,device:'one'}, {},{locale}).root;
  assert.equal(filtered.querySelector('.ns-wan-accounting'),null);
+ assert.equal(filtered.querySelector('.ns-accounting-ledger'),null);
  assert.equal(filtered.querySelector('.ns-tunnel-accounting'),null);
+ const tunnel_paths={tun7:{upload:75,download:8}};
+ const selected=setup({...fixture,device:'one',tunnel_paths,
+  devices:[{name:'Desk',mac:'device',ip:'client',upload:100,download:200,tunnel_paths}],
+  applications:[{id:'Meeting',name:'Meeting',upload:100,download:200,tunnel_paths}]}, {},{locale}).root;
+ assert.equal(selected.querySelector('.ns-tunnel-accounting'),null);
+ for (const cls of ['.ns-device-label','.ns-app-label','.ns-tunnel-subset']) {
+  const label=text(selected.querySelector(cls));
+  assert(label.includes('tun7') && label.includes('↑ 75 B') && label.includes('↓ 8 B'),label);
+ }
 }
 
 // The repeated local hour at DST fallback must carry distinct zone labels.
@@ -76,9 +93,12 @@ const previousTimezone=process.env.TZ;
 try {
  process.env.TZ='Europe/London';
  const first=Date.parse('2026-10-25T00:00:00Z')/1000, second=first+3600;
- const root=setup({...base(),wan_interfaces:[{name:'wan',hours:[
+ const root=setup({...base(),hours:5,range_start:first,range_end:second,wan_interfaces:[{name:'wan',hours:[
   {bucket:first,upload:1,download:2},{bucket:second,upload:1,download:2}]}]}, {},{locale:'en'}).root;
  const visible=text(root.querySelector('.ns-wan-accounting'));
+ const span=text(root.querySelector('.ns-hour-window'));
+ assert(span.includes('GMT+1') || span.includes('BST'));
+ assert(span.includes('GMT'));
  assert(visible.includes('GMT+1') || visible.includes('BST'));
  assert(visible.includes('GMT'));
 } finally {

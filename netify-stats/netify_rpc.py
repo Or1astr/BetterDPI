@@ -7,6 +7,7 @@ import sys
 import time
 
 sys.path.insert(0, "/usr/lib/netify-stats")
+from betterdpi_files import database_files, runtime_file
 from netify_classify import Classifier
 from netify_storage import save_limit, footprint, read_settings_snapshot
 from netify_control import set_enabled, control_status
@@ -16,20 +17,30 @@ from netify_update import read_status, start_check, start_install
 from netify_wan import query_wan
 from netify_minute import query_series
 
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 
 
 DB_PATH = "/tmp/netify-stats/stats.db"
 COLLECTOR_STATUS = "/tmp/netify-stats/status.json"
-NETIFY_STATUS = "/var/run/netifyd/status.json"
+MAX_REQUEST_BYTES = 64 * 1024
+METHODS = {"summary": {"hours": 0, "device": "", "app_page": 0, "device_page": 0,
+                       "sort": "", "direction": "", "expanded": "", "identification": "",
+                       "search": "", "application": "", "trend": ""},
+           "set_interface": {"interface": ""}, "set_storage": {"max_storage_mib": 0},
+           "set_enabled": {"enabled": False}, "check_update": {}, "install_update": {"version": ""}}
 
 
 def load_json(path):
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except Exception:
-        return {}
+        with os.fdopen(runtime_file(path), 'rb') as handle:
+            raw = handle.read(256 * 1024 + 1)
+        if len(raw) <= 256 * 1024:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
 
 
 def device_names():
@@ -46,13 +57,6 @@ def device_names():
     except OSError:
         pass
     return names
-
-
-def pretty_app(value):
-    value = value or "Unknown"
-    if value.startswith("netify."):
-        value = value[7:]
-    return value.replace("-", " ").replace("/", " / ").title()
 
 
 def query_summary(params):
@@ -92,6 +96,17 @@ def query_summary(params):
     control = control_status(config['enabled'])
     control['config_error'] = config['config_error']
     selected = config['interface']
+    storage = dict(database_bytes=0, wal_bytes=0, shm_bytes=0, used_bytes=0,
+                   max_storage_mib=config['max_storage_mib'], error=config['storage_error'])
+    available = False
+    try:
+        database_files(DB_PATH)
+        storage.update(footprint(DB_PATH))
+        available = True
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        storage['error'] = str(exc)
     response = {
         "version": VERSION,
         "enabled": config['enabled'],
@@ -134,10 +149,9 @@ def query_summary(params):
         "interface_choices": interface_choices(),
         "selected_interface": selected,
         "active_interfaces": [selected] if selected else [],
-        "storage": dict(footprint(DB_PATH), max_storage_mib=config['max_storage_mib'],
-                        error=config['storage_error']),
+        "storage": storage,
     }
-    if not os.path.exists(DB_PATH):
+    if not available:
         return response
     # A failed classifier/query must release its read snapshot immediately too,
     # otherwise retained tracebacks can keep WAL pages pinned indefinitely.
@@ -203,9 +217,10 @@ def query_summary(params):
             for item in response['wan_interfaces']:
                 # Only compare matching interface names over the same SQL
                 # range. Signed residuals are discrepancies, not VPN/blocking.
-                if item['name'] in kernel and not item['direction_unconfirmed_bytes']:
+                if item['name'] in kernel:
                     meter = kernel[item['name']]
-                    item['residual'] = {key:meter[key]-item[key] for key in ('upload','download')}
+                    if not item['direction_unconfirmed_bytes']:
+                        item['residual'] = {key:meter[key]-item[key] for key in ('upload','download')}
                     item['interface_total'] = {key:meter[key] for key in ('upload','download')}
                     item['interface_since'] = meter['since']
                     item['interface_until'] = meter['until']
@@ -214,12 +229,13 @@ def query_summary(params):
             latest_ips = dict(db.execute('SELECT mac, ip FROM device_latest'))
         response.update(aggregate(db, start, device, now, classifier, names, latest_ips,
                                   app_page, device_page, sort, direction, expanded, end=end,
-                                  identification=identification, search=search, application=application))
+                                  identification=identification, search=search, application=application,
+                                  hourly_timeline=not minute_trend))
         if minute_trend:
             # Minute records are a short-lived derivative for this chart only.
             # Never add them to totals or invent them from aggregated history.
             # Application/domain filters use the existing classified hour data.
-            minutes = query_series(db, max(0, (now//60-59)*60), now, device=device)
+            minutes = query_series(db, response['timeline_range_start'], now, device=device)
             response.update(timeline=minutes['timeline'],
                             timeline_resolution_seconds=60,
                             timeline_range_start=minutes['range_start'],
@@ -237,47 +253,38 @@ def main():
     if len(sys.argv) < 2:
         return 1
     if sys.argv[1] == "list":
-        print(json.dumps({"summary": {"hours": 0, "device": "", "app_page": 0, "device_page": 0, "sort": "", "direction": "", "expanded": "", "identification": "", "search": "", "application": "", "trend": ""}, "set_interface": {"interface": ""}, "set_storage": {"max_storage_mib": 0}, "set_enabled": {"enabled": False}, "check_update": {}, "install_update": {"version": ""}}, separators=(",", ":")))
+        print(json.dumps(METHODS, separators=(',', ':')))
         return 0
-    if sys.argv[1] == 'call' and len(sys.argv) >= 3 and sys.argv[2] in ('check_update', 'install_update'):
-        try:
-            params = json.load(sys.stdin)
-        except (ValueError, TypeError):
-            params = {}
-        version = params.get('version') if isinstance(params, dict) else None
-        result = start_check(VERSION) if sys.argv[2] == 'check_update' else start_install(VERSION, version)
-        print(json.dumps(result, separators=(',', ':')))
+    if sys.argv[1] != 'call' or len(sys.argv) < 3 or sys.argv[2] not in METHODS:
+        print(json.dumps({"error": "unknown_method"}))
         return 0
-    if sys.argv[1] == 'call' and len(sys.argv) >= 3 and sys.argv[2] == 'set_interface':
-        try:
-            result = save_interface(json.load(sys.stdin).get('interface'))
-        except (ValueError, TypeError, AttributeError, OSError) as exc:
-            result = {'error': str(exc)}
-        print(json.dumps(result))
-        return 0
-    if sys.argv[1] == 'call' and len(sys.argv) >= 3 and sys.argv[2] == 'set_enabled':
-        try:
-            result = set_enabled(json.load(sys.stdin).get('enabled'))
-        except Exception as exc:
-            result = {'error':str(exc), 'control': control_status()}
-        print(json.dumps(result))
-        return 0
-    if sys.argv[1] == 'call' and len(sys.argv) >= 3 and sys.argv[2] == 'set_storage':
-        try:
-            params = json.load(sys.stdin)
+    method = sys.argv[2]
+    try:
+        raw = getattr(sys.stdin, 'buffer', sys.stdin).read(MAX_REQUEST_BYTES + 1)
+        if isinstance(raw, str):
+            raw = raw.encode('utf-8')
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise ValueError('Request exceeds the size limit.')
+        params = json.loads(raw or b'{}')
+        if not isinstance(params, dict):
+            raise ValueError('Expected a JSON object.')
+        if method == 'summary':
+            result = query_summary(params)
+        elif method == 'set_interface':
+            result = save_interface(params.get('interface'))
+        elif method == 'set_storage':
             result = save_limit(params.get('max_storage_mib'))
-        except (ValueError, TypeError, AttributeError, OSError) as exc:
-            result = {'error': str(exc)}
-        print(json.dumps(result))
-        return 0
-    if sys.argv[1] == "call" and len(sys.argv) >= 3 and sys.argv[2] == "summary":
-        try:
-            params = json.load(sys.stdin)
-        except Exception:
-            params = {}
-        print(json.dumps(query_summary(params), separators=(",", ":")))
-        return 0
-    print(json.dumps({"error": "unknown_method"}))
+        elif method == 'set_enabled':
+            result = set_enabled(params.get('enabled'))
+        elif method == 'check_update':
+            result = start_check(VERSION)
+        else:
+            result = start_install(VERSION, params.get('version'))
+    except Exception as exc:
+        result = {'error': str(exc)}
+        if method == 'set_enabled':
+            result['control'] = control_status()
+    print(json.dumps(result, separators=(',', ':')))
     return 0
 
 

@@ -47,9 +47,9 @@ class FakeFirewall:
         self.leases = {}
         self.error = ''
         self.calls = 0
-    def expire(self, now):
+    def expire(self, now, cleanup=True):
         self.calls += 1
-    def clear(self):
+    def clear(self, reason='worker_cleanup'):
         self.leases.clear()
     def install(self, *_args):
         raise AssertionError('Observe mode must not install rules')
@@ -89,10 +89,11 @@ def collector(feature=None):
         obj.features=feature
     return obj
 
-def enabled():
+def enabled(runtime_dir):
     clock=Clock()
     bridge=FeatureBridge(config_path='/tmp/betterdpi-benchmark-do-not-read.json')
-    worker=Worker(validate({'enabled':True,'mode':'observe'}),firewall=FakeFirewall(),clock=clock.monotonic,wall=clock.wall)
+    worker=Worker(validate({'enabled':True,'mode':'observe'}),runtime_dir=runtime_dir,
+                  firewall=FakeFirewall(),clock=clock.monotonic,wall=clock.wall)
     worker.connected=True
     bridge.worker=worker
     bridge.active=True
@@ -108,18 +109,21 @@ def baseline():
     raw=[line for round_ in raw for line in round_]*2
     parsed=[event for round_ in parsed for event in round_]*2
     source=textwrap.dedent(inspect.getsource(netify_collector.Collector.read_message))
-    snippet="        features = getattr(self, 'features', None)\n        if features and features.active:\n            features.submit(message)\n"
-    assert source.count(snippet)==1
+    lookup="    features = getattr(self, 'features', None)\n"
+    dispatch="        if features and features.active:\n            features.submit(message)\n"
+    assert source.count(lookup)==source.count(dispatch)==1
     namespace={}
-    exec(source.replace(snippet,''),netify_collector.__dict__,namespace)
+    exec(source.replace(lookup,'    features = None\n').replace(dispatch,''),netify_collector.__dict__,namespace)
     pre_hook=namespace['read_message']
     current=netify_collector.Collector.read_message
     off=collector(FeatureBridge(config_path='/tmp/benchmark-no-config.json'))
     pre=collector()
     values={'read_message_no_hook':[],'read_message_disabled':[],'parsed_no_hook':[],'parsed_disabled':[]}
-    parsed_namespace={}
-    exec('def parsed_dispatch(self, message):\n'+textwrap.indent(textwrap.dedent(snippet),'    ')+'    self.handle(message)\n',{},parsed_namespace)
-    parsed_hook=parsed_namespace['parsed_dispatch']
+    def parsed_hook(self,message):
+        features=getattr(self, 'features', None)
+        if features and features.active:
+            features.submit(message)
+        self.handle(message)
     def plain(self,message):
         self.handle(message)
     cases=[('read_message_no_hook',pre_hook,pre,raw),('read_message_disabled',current,off,raw),
@@ -145,8 +149,8 @@ def baseline():
         result[label+'_paired_overhead_percent_median']=statistics.median((right/left-1)*100 for left,right in pairs)
     return result
 
-def stream(raw, include_scoring=True):
-    obj,worker,clock=enabled()
+def stream(raw, runtime_dir, include_scoring=True):
+    obj,worker,clock=enabled(runtime_dir)
     evaluations=[]
     start=time.perf_counter()
     for round_,lines in enumerate(raw):
@@ -169,14 +173,14 @@ def stream(raw, include_scoring=True):
            'max_evaluation_ms':max(evaluations)*1000 if evaluations else None}
     return elapsed,stats,(obj,worker,clock)
 
-def benchmark_enabled(flow_count):
+def benchmark_enabled(flow_count, runtime_dir):
     raw,_parsed=fixture(flow_count)
     count=sum(map(len,raw))
     values=[]
     results=[]
     for repeat in range(REPEATS+1):
         gc.collect()
-        elapsed,stats,objects=stream(raw)
+        elapsed,stats,objects=stream(raw, runtime_dir)
         if repeat:
             values.append(elapsed)
             results.append(stats)
@@ -189,12 +193,12 @@ def benchmark_enabled(flow_count):
     result['last_run']=results[-1]
     return result
 
-def memory():
+def memory(runtime_dir):
     raw,_parsed=fixture(1000)
     gc.collect()
     tracemalloc.start()
     initial=tracemalloc.get_traced_memory()[0]
-    elapsed,stats,objects=stream(raw)
+    elapsed,stats,objects=stream(raw, runtime_dir)
     gc.collect()
     current,peak=tracemalloc.get_traced_memory()
     result={'tracemalloc_retained_bytes_above_start':current-initial,'tracemalloc_peak_bytes_above_start':peak-initial,
@@ -216,12 +220,13 @@ result={'mode':mode,'host':{'python':sys.version,'platform':platform.platform(),
                        'Observe mode and fake firewall: no kernel/firewall mutations, conntrack/neighbour commands or auto-mode cost.',
                        'No status-file publications/config polls included in per-event throughput.',
                        'Tracemalloc measures Python allocations, not RSS; fixture allocated before tracing.']}
-if mode=='baseline':
-    result['measurement']=baseline()
-elif mode=='memory':
-    result['measurement']=memory()
-else:
-    result['measurement']=benchmark_enabled(int(mode))
+with tempfile.TemporaryDirectory(prefix='betterdpi-bench-') as runtime_dir:
+    if mode=='baseline':
+        result['measurement']=baseline()
+    elif mode=='memory':
+        result['measurement']=memory(runtime_dir)
+    else:
+        result['measurement']=benchmark_enabled(int(mode), runtime_dir)
 result['source_hashes_end']=hashes()
 args.output_dir.mkdir(parents=True,exist_ok=True)
 path=args.output_dir / ('betterdpi-pcdn-benchmark-'+mode+'.json')

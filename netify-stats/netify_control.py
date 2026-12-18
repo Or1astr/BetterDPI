@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from betterdpi_files import database_files
 from netify_storage import read_enabled, update_settings, settings_snapshot
 from netify_update import installation_active
 
@@ -152,7 +153,8 @@ def set_enabled(enabled):
             # Reset the measurement baseline, not history: paused WAN bytes
             # must not be backfilled on resume.
             if not enabled or not collector_running():
-                if Path(DB_PATH).exists():
+                if os.path.lexists(DB_PATH):
+                    database_files(DB_PATH, writable=True)
                     with closing(sqlite3.connect(DB_PATH,timeout=min(5, remaining(deadline)))) as db, db:
                         db.execute('DELETE FROM interface_baseline')
                         db.execute('PRAGMA busy_timeout=%d' % max(1, int(min(5, remaining(deadline))*1000)))

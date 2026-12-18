@@ -44,7 +44,7 @@ normalize_domain = domain
 
 
 def matches(host, domains):
-    if not isinstance(host, str) or len(host) > 254:
+    if not domains or not isinstance(host, str) or len(host) > 254:
         return False
     try:
         host = domain(host)
@@ -54,14 +54,6 @@ def matches(host, domains):
 
 
 domain_matches = matches
-
-
-def device_allowed(mac, settings):
-    return isinstance(mac, str) and mac.lower() in settings.get('allow_devices', ())
-
-
-def domain_allowed(host, settings):
-    return matches(host, settings.get('allow_domains', ()))
 
 
 def _integer(value, name, lower, upper):

@@ -91,7 +91,9 @@ const releaseButton=ui=>ui.view.leasesPanel.querySelector('button');
   {timestamp:1001,outcome:'evidence_incomplete',score:80,threshold:80,guards:['incomplete_window']},
   {timestamp:1002,outcome:'below_threshold',score:40,threshold:80,sample_type:'fanout_watch',guards:['not_uploading'],host:'<script>bad</script>'}
  ]};
- historyData.runtime.fast_path={matched:12,unattributed:4,error:''};
+ historyData.runtime.fast_path={matched:12,unattributed:4,upload_only:true,error:''};
+ historyData.runtime.observations.recent.push({timestamp:1003,outcome:'would_arm',score:80,threshold:80,
+  sample_type:'conditional_upload',aggregation:'cross_port',metrics:{serving_peers:4,distributed_upload:1048576}});
  historyData.runtime.observations.recent[0].evidence_source='conntrack_fast';
  historyData.runtime.observations.recent[0].observed_seconds=3;
  historyData.runtime.observations.recent[0].connection_upload_bytes=294912;
@@ -101,10 +103,30 @@ const releaseButton=ui=>ui.view.leasesPanel.querySelector('button');
  historyData.runtime.observations.recent[0].coverage={execution_readiness:{supported:false}};
  const history=setup(historyData);
  assert(text(history.view.observationsPanel).includes('Simulated block; not executed'));
+ assert(text(history.view.observationsPanel).includes('Conditional upload rule simulated only'));
+ assert(text(history.root).includes('Only uploads can be blocked.'));
  assert(text(history.view.observationsPanel).includes('Seconds observed: 3'));
  assert(text(history.view.observationsPanel).includes('Connection upload at trigger: 288.0 KiB'));
  assert(text(history.view.statusPanel).includes('does not require waiting 30 minutes'));
  assert(text(history.view.diagnosticsPanel).includes('Fast counter coverage: 12'));
+ const inlineData=base();
+ inlineData.runtime.inline={active:true,stats:{packets:123,bytes:80000,identities:16,id_le_1:15,reject_packets:0,reject_bytes:0}};
+ const inlineText=text(setup(inlineData).view.diagnosticsPanel);
+ assert(inlineText.includes('NFQUEUE ↑ 123'));
+ assert(inlineText.includes('ID ≤ 1 ms · 15'));
+ assert(inlineText.includes('DROP ↑ 0'));
+ inlineData.runtime.inline.active=false;
+ const inactiveText=text(setup(inlineData).view.diagnosticsPanel);
+ assert(inactiveText.includes('R13 · NFQUEUE · Stopped'));
+ assert(!inactiveText.includes('NFQUEUE ↑'));
+ inlineData.runtime.inline={revision:14,active:true,stats:{...inlineData.runtime.inline.stats,
+   after_pass:1024,after_pending:2048,after_uncertain:8192,hit_groups:3,rechecks:4,assisted:2}};
+ const updated=text(setup(inlineData).view.diagnosticsPanel);
+ assert(updated.includes('R14 · NFQUEUE · Running'));
+ assert(updated.includes('Resumed uploads blocked again 4'));
+ assert(updated.includes('Verified handoff hits 2'));
+ assert(updated.includes('after the first drop 3.0 KiB'));
+ assert(updated.includes('Timing uncertain 8.0 KiB'));
  assert(text(history.view.statusPanel).includes('TPROXY fixture'));
  assert(text(history.view.observationsPanel).includes('Platform precheck failed; this score is not an executable block.'));
  assert(text(history.view.observationsPanel).includes('Records waiting to be written: 4'));

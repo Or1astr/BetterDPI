@@ -13,10 +13,12 @@ sys.path.insert(0, '/usr/lib/netify-stats')
 source_features = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'features')
 if os.path.isdir(source_features):
     sys.path.insert(0, source_features)
+from betterdpi_files import runtime_directory, runtime_file
 from anti_pcdn.config import CONFIG_PATH, DEFAULTS, MAX_CONFIG_BYTES, load, save
 
 RUNTIME_DIR = '/tmp/betterdpi-anti-pcdn'
 STATUS_PATH = RUNTIME_DIR + '/status.json'
+INLINE_PATH = RUNTIME_DIR + '/inline.json'
 RELEASE_PATH = RUNTIME_DIR + '/release.json'
 COLLECTOR_STATUS_PATH = '/tmp/netify-stats/status.json'
 MAX_STATUS_BYTES = 256 * 1024
@@ -25,7 +27,7 @@ METHODS = {'status': {}, 'configure': {'settings': {}}, 'release': {'id': ''}}
 
 
 def read_object(path, limit=MAX_STATUS_BYTES):
-    with open(path, 'rb') as handle:
+    with os.fdopen(runtime_file(path), 'rb') as handle:
         raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise ValueError('Runtime status exceeds the size limit.')
@@ -55,6 +57,7 @@ def status(now=None):
         result['config_error'] = str(exc)
     try:
         result['runtime'] = read_object(STATUS_PATH)
+        result['runtime'].pop('inline_support', None)
         result['stale'] = not fresh(result['runtime'], now)
     except FileNotFoundError:
         # Disabled features never create a worker or status file. The absent
@@ -62,6 +65,19 @@ def status(now=None):
         pass
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         result['runtime_error'] = str(exc)
+    if result['runtime']:
+        try:
+            inline = read_object(INLINE_PATH, 16384)
+            if inline.get('revision') in (13, 14):
+                inline['active'] = (inline.get('active') is True and not result['stale']
+                                    and fresh(inline, now) and now - inline['timestamp'] < 5
+                                    and result['settings'].get('enabled') is True
+                                    and result['settings'].get('mode') == 'auto')
+                result['runtime']['inline'] = inline
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, RecursionError):
+            result['runtime']['inline'] = {'active': False, 'error': 'invalid_snapshot'}
     try:
         collector = read_object(COLLECTOR_STATUS_PATH)
         result['collector_recent'] = fresh(collector, now)
@@ -96,7 +112,7 @@ def release(lease_id, now=None):
     # Hard-linking a fully written temporary file publishes atomically and will
     # never replace a request another RPC already queued.
     parent = os.path.dirname(RELEASE_PATH)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    runtime_directory(parent, prepare=True)
     descriptor, temporary = tempfile.mkstemp(prefix='.release-', dir=parent)
     try:
         with os.fdopen(descriptor, 'w') as handle:

@@ -4,7 +4,6 @@ This is a short-lived chart index, never another source of traffic totals. No
 application/domain dimensions or second capture are retained here.
 """
 from collections import Counter
-import sqlite3
 import time
 
 RETENTION_MINUTES = 120
@@ -12,6 +11,31 @@ MAX_ROWS = 32768
 MAX_PENDING = 2048
 MAX_COUNTER = (1 << 63) - 1
 HEARTBEAT_GAP = 15
+FINAL_FAULT = 1  # Includes legacy faults whose cause cannot be reconstructed.
+WAITING_METADATA = 2
+UNATTRIBUTED = 4
+MAX_ISSUES = 2048
+
+
+def prune_hour_rows(db, buckets):
+    """Invalidate the chart in the transaction which removes its hourly source."""
+    if not buckets:
+        return
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                      "AND name IN ('device_minutes','minute_coverage')")}
+    ranges = [(hour, hour + 3600) for hour in buckets]
+    if 'minute_coverage' in tables:
+        if 'device_minutes' in tables:
+            # Losing bytes invalidates this minute. Complete, observed idle
+            # minutes in the same hour retain their zero-byte coverage.
+            db.executemany('''INSERT INTO minute_coverage
+                SELECT DISTINCT bucket,0,1 FROM device_minutes
+                WHERE bucket>=? AND bucket<? AND (upload>0 OR download>0)
+                ON CONFLICT(bucket) DO UPDATE SET fault=minute_coverage.fault | excluded.fault''', ranges)
+        else:
+            db.executemany('UPDATE minute_coverage SET fault=1 WHERE bucket>=? AND bucket<?', ranges)
+    if 'device_minutes' in tables:
+        db.executemany('DELETE FROM device_minutes WHERE bucket>=? AND bucket<?', ranges)
 
 
 class MinuteSeries:
@@ -19,6 +43,8 @@ class MinuteSeries:
         self.db = db
         self.pending = {}
         self.coverage = {}
+        self.waiting_by_minute = Counter()
+        self.finished_waits = set()
         self.counters = Counter()
         self.error = ''
         self.sequence = 0
@@ -26,6 +52,7 @@ class MinuteSeries:
         self.previous = None
         self.cutoff = None
         self.last_prune = None
+        self.row_upper_bound = 0
         db.execute('''CREATE TABLE IF NOT EXISTS device_minutes (
             bucket INTEGER NOT NULL,
             device_id INTEGER NOT NULL REFERENCES traffic_devices(id) ON DELETE CASCADE,
@@ -35,19 +62,71 @@ class MinuteSeries:
         db.execute('CREATE INDEX IF NOT EXISTS device_minutes_device ON device_minutes(device_id,bucket)')
         db.execute('''CREATE TABLE IF NOT EXISTS minute_coverage (
             bucket INTEGER PRIMARY KEY, mask INTEGER NOT NULL, fault INTEGER NOT NULL)''')
-        # A rollback removes this marker too. In-memory deltas must not survive
-        # the transaction that held their corresponding hourly records.
+        # Only scoped exceptions need a row, never a device x minute matrix.
+        self.scoped_waits = Counter()
+        self.scoped_finished = set()
+        self.scoped_rows = 0
+        db.execute('''CREATE TABLE IF NOT EXISTS minute_issues (
+            bucket INTEGER, mac TEXT, ip TEXT, state INTEGER NOT NULL,
+            PRIMARY KEY(bucket,mac,ip)) WITHOUT ROWID''')
+        # Create the rollback marker before DML starts a transaction.
         db.execute('CREATE TEMP TABLE IF NOT EXISTS minute_transaction (id INTEGER PRIMARY KEY, token INTEGER)')
+        if db.execute('SELECT 1 FROM minute_issues WHERE state=2 LIMIT 1').fetchone():
+            db.execute('UPDATE minute_issues SET state=1 WHERE state=2')
+        # Only the collector that queued a delta can replay it. After a restart
+        # a persisted waiting flag is a real gap for that minute.
+        if db.execute('SELECT 1 FROM minute_coverage WHERE fault & ? LIMIT 1', (WAITING_METADATA,)).fetchone():
+            db.execute('UPDATE minute_coverage SET fault=(fault | ?) & ~? WHERE fault & ?', (FINAL_FAULT, WAITING_METADATA, WAITING_METADATA))
 
     def _fault(self, bucket):
         if self.cutoff is not None and bucket < self.cutoff:
             return
         mask, _fault = self.coverage.get(bucket, (0, 0))
-        self.coverage[bucket] = (mask, 1)
+        self.coverage[bucket] = (mask, _fault | FINAL_FAULT)
 
     def note_gap(self, timestamp, reason):
         self._fault(int(timestamp) // 60 * 60)
         self.counters[reason] += 1
+
+    def unassigned(self, timestamp):
+        bucket = int(timestamp)//60*60
+        mask, fault = self.coverage.get(bucket, (0, 0))
+        self.coverage[bucket] = (mask, fault | UNATTRIBUTED)
+        self.counters['unattributed_events'] += 1
+
+    def track_device(self, timestamp, mac, ip, change, failed=False):
+        key = (int(timestamp)//60*60, mac, ip)
+        self.scoped_waits[key] += change
+        if not self.scoped_waits[key]:
+            del self.scoped_waits[key]
+        if failed:
+            self.scoped_finished.add(key)
+
+    def _flush_issues(self, current):
+        existing = set(self.db.execute('SELECT bucket,mac,ip FROM minute_issues WHERE state=2'))
+        for k in existing - self.scoped_waits.keys():
+            self.db.execute('DELETE FROM minute_issues WHERE bucket=? AND mac=? AND ip=? AND state=2', k)
+        for k in (self.scoped_waits.keys() - existing) | self.scoped_finished:
+            if not self.cutoff <= k[0] <= current:
+                continue
+            if self.scoped_rows >= MAX_ISSUES and k not in existing:
+                self.db.execute('''INSERT INTO minute_coverage VALUES (?,0,1)
+                    ON CONFLICT(bucket) DO UPDATE SET fault=fault|1''', (k[0],))
+                self.counters['issue_limit'] += 1
+                continue
+            self.db.execute('''INSERT INTO minute_issues VALUES (?,?,?,?)
+                ON CONFLICT(bucket,mac,ip) DO UPDATE SET state=MIN(state,excluded.state)''',
+                (*k, 1 if k in self.scoped_finished else 2))
+            self.scoped_rows += 1
+        self.scoped_finished.clear()
+
+    def track_metadata(self, timestamp, change):
+        # One count per affected minute, regardless of the number of flows.
+        bucket = int(timestamp) // 60 * 60
+        self.waiting_by_minute[bucket] += change
+        if not self.waiting_by_minute[bucket]:
+            del self.waiting_by_minute[bucket]
+            self.finished_waits.add(bucket)
 
     def _buffer(self, timestamp, device_id, upload, download):
         bucket = int(timestamp) // 60 * 60
@@ -130,18 +209,17 @@ class MinuteSeries:
             self.coverage[bucket] = (prior | mask, fault)
             start = until
 
-    def prune_hours(self, buckets):
+    def prune_hours(self, buckets, *, stored_rows_pruned=False):
         """Mirror removed hourly data before a dictionary ID can be reused."""
         buckets = set(buckets)
         if not buckets:
             return
         for key in tuple(self.pending):
             if key[0] // 3600 * 3600 in buckets:
-                self.pending.pop(key)
-                self._fault(key[0])
-        for bucket in buckets:
-            self.db.execute('DELETE FROM device_minutes WHERE bucket>=? AND bucket<?', (bucket, bucket + 3600))
-            self.db.execute('UPDATE minute_coverage SET fault=1 WHERE bucket>=? AND bucket<?', (bucket, bucket + 3600))
+                if any(self.pending.pop(key)):
+                    self._fault(key[0])
+        if not stored_rows_pruned:
+            prune_hour_rows(self.db, buckets)
 
     def flush(self, now=None):
         """Flush with the collector's current transaction, without committing it."""
@@ -164,11 +242,12 @@ class MinuteSeries:
                 if upload >= 0 and download >= 0:
                     # A dictionary removed after an unrelated transaction
                     # failure must never be recreated by the projection.
-                    self.db.execute('''INSERT INTO device_minutes
+                    changed = self.db.execute('''INSERT INTO device_minutes
                         SELECT ?,id,?,? FROM traffic_devices WHERE id=?
                         ON CONFLICT(bucket,device_id) DO UPDATE SET
                         upload=upload+excluded.upload,download=download+excluded.download''',
-                        (bucket, upload, download, device_id))
+                        (bucket, upload, download, device_id)).rowcount
+                    gap_reason = 'missing_device_rows'
                 else:
                     # Corrections never resurrect pruned rows or subtract
                     # another bucket. An insufficient surviving row is a gap.
@@ -176,18 +255,40 @@ class MinuteSeries:
                         SET upload=upload+?,download=download+?
                         WHERE bucket=? AND device_id=? AND upload>=? AND download>=?''',
                         (upload, download, bucket, device_id, max(0, -upload), max(0, -download))).rowcount
-                    if not changed:
-                        mask, _ = coverage.get(bucket, (0, 0))
-                        coverage[bucket] = mask, 1
-                        self.counters['correction_gaps'] += 1
+                    gap_reason = 'correction_gaps'
+                if not changed:
+                    mask, _ = coverage.get(bucket, (0, 0))
+                    coverage[bucket] = mask, FINAL_FAULT
+                    self.counters[gap_reason] += 1
+            # Reconcile with the committed flags even after a database rollback.
+            # Only the waiting bit is reversible. Update it in the transaction
+            # that writes the recovered bytes, including for an earlier minute.
+            persisted = {row[0] for row in self.db.execute(
+                'SELECT bucket FROM minute_coverage WHERE fault & ?', (WAITING_METADATA,))}
+            for bucket in persisted.symmetric_difference(self.waiting_by_minute):
+                coverage.setdefault(bucket, (0, 0))
+            # A rollback can restore a waiting flag after the replay and its
+            # bytes were rolled back. Without a new resolution, keep this gap.
+            for bucket in persisted - self.waiting_by_minute.keys() - self.finished_waits:
+                coverage[bucket] = coverage[bucket][0], FINAL_FAULT
             self.db.executemany('''INSERT INTO minute_coverage VALUES (?,?,?)
-                ON CONFLICT(bucket) DO UPDATE SET mask=mask|excluded.mask,fault=MAX(fault,excluded.fault)''',
-                ((bucket, mask, fault) for bucket, (mask, fault) in coverage.items() if self.cutoff <= bucket <= current))
-            if current != self.last_prune:
+                ON CONFLICT(bucket) DO UPDATE SET mask=mask|excluded.mask,
+                fault=(minute_coverage.fault & ?) | excluded.fault''',
+                ((bucket, mask, fault | (WAITING_METADATA if bucket in self.waiting_by_minute else 0), FINAL_FAULT | UNATTRIBUTED)
+                 for bucket, (mask, fault) in coverage.items() if self.cutoff <= bucket <= current))
+            # Each pending device/minute adds at most one row. Recount at
+            # minute boundaries or before the hard cap could be crossed.
+            recount = current != self.last_prune
+            if recount:
                 self.db.execute('DELETE FROM device_minutes WHERE bucket<? OR bucket>?', (self.cutoff, current))
                 self.db.execute('DELETE FROM minute_coverage WHERE bucket<? OR bucket>?', (self.cutoff, current))
+                self.db.execute('DELETE FROM minute_issues WHERE bucket<? OR bucket>?', (self.cutoff, current))
+                self.scoped_rows = self.db.execute('SELECT COUNT(*) FROM minute_issues').fetchone()[0]
                 self.last_prune = current
-            count = self.db.execute('SELECT COUNT(*) FROM device_minutes').fetchone()[0]
+            self._flush_issues(current)
+            count = self.row_upper_bound + len(pending)
+            if recount or count > MAX_ROWS:
+                count = self.db.execute('SELECT COUNT(*) FROM device_minutes').fetchone()[0]
             while count > MAX_ROWS:
                 oldest = self.db.execute('SELECT MIN(bucket) FROM device_minutes').fetchone()[0]
                 removed = self.db.execute('DELETE FROM device_minutes WHERE bucket=?', (oldest,)).rowcount
@@ -196,10 +297,14 @@ class MinuteSeries:
                 count -= removed
                 self.counters['pruned_rows'] += removed
             self.db.execute('RELEASE minute_flush')
+            self.row_upper_bound = count
+            self.finished_waits.clear()
         except Exception:
             if self.db.in_transaction:
                 self.db.execute('ROLLBACK TO minute_flush')
                 self.db.execute('RELEASE minute_flush')
+            self.coverage = coverage
+            self.last_prune = None
             for bucket, _device_id in pending:
                 self._fault(bucket)
             self.counters['discarded_batches'] += bool(pending)
@@ -226,16 +331,33 @@ def query_series(db, start, end, device=''):
         'SELECT bucket,SUM(upload),SUM(download) FROM device_minutes WHERE ' + where + ' GROUP BY bucket', args)}
     coverage = {bucket: (mask, fault) for bucket, mask, fault in db.execute(
         'SELECT bucket,mask,fault FROM minute_coverage WHERE bucket>=? AND bucket<=?', (start, last))}
+    scoped = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='minute_issues'").fetchone():
+        sql = 'SELECT bucket, MIN(state) FROM minute_issues WHERE bucket BETWEEN ? AND ?'
+        params = [start, last]
+        if device:
+            sql += ' AND (mac=? OR ip=?)'
+            params.extend((device, device))
+        scoped = dict(db.execute(sql+' GROUP BY bucket', params))
     for bucket in range(start, last + 1, 60):
         mask, fault = coverage.get(bucket, (0, 0))
         expected_seconds = min(60, max(0, end - bucket))
         expected = (1 << expected_seconds) - 1
         has_bytes = bucket in totals
-        if not has_bytes and (not mask or fault):
+        issue = ('capture' if fault & FINAL_FAULT or not mask or mask & expected != expected else
+                 'device' if scoped.get(bucket) == 1 else
+                 'waiting' if fault & WAITING_METADATA or scoped.get(bucket) == 2 else
+                 'unattributed' if fault & UNATTRIBUTED else '')
+        if not has_bytes and (not mask or fault or bucket in scoped):
             state, upload, download = 'missing', None, None
         else:
-            state = 'complete' if expected and mask & expected == expected and not fault else 'partial'
+            if issue == 'unattributed':
+                state = 'unattributed'
+            else:
+                state = 'complete' if expected and not issue else 'partial'
             upload, download = totals.get(bucket, (0, 0))
         result['timeline'].append({'bucket': bucket, 'upload': upload, 'download': download,
                                    'coverage': state, 'covered': state != 'missing'})
+        if issue:
+            result['timeline'][-1]['issue'] = issue
     return result

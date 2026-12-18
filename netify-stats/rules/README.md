@@ -2,14 +2,17 @@
 
 规则用于“域名归属到应用”的报表分类，不是防火墙或 DNS 拦截规则。不会更改网络放行策略，不会解密连接，也不覆盖数据库原始应用名和主机名。Netify 已识别的原生应用始终优先。
 
-| 来源 | 固定提交 | 纳入规则 | 许可原文 |
+| 来源 | 固定提交或实测日期 | 纳入规则 | 许可原文 |
 | --- | --- | ---: | --- |
 | [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community) | 5b6a77d14fb904a1255f02e2e1b2bcc36ed31f83 | 23,878 | COMMUNITY-LICENSE（MIT） |
 | [NextDNS/services](https://github.com/nextdns/services) | 4b73ad9798dc4f75842c9e21c1c45b04be524412 | 17 | NEXTDNS-LICENSE（MIT） |
+| [BetterDPI 人工复核的 iCloud Drive 端点](https://github.com/ProxymanApp/Proxyman/issues/594) | 2022-12-09 | 1 | 仅记录公开实测的主机名 |
 
-总计 23,895 条 exact/suffix 规则，比上一版净增 195 条，应用/服务标签由 1,407 增至 1,442 个。JSON 从 717,514 增至 725,429 字节（约 1.1%）。总数不等于应用数量或识别率；多义规则保留候选，不强选应用。JSON 的 sources、default_rule_source、rule_sources 保存来源、固定版本和规则级出处；RPC 返回 rules_sources，悬停信息反映当前查询实际命中的来源。
+当前规则库包含 1,236 条精确匹配和 22,660 条后缀匹配，共 23,896 条规则、1,442 个应用或服务标签。JSON 大小为 725,697 字节。多义规则保留候选，报表显示命中规则的来源。JSON 的 `sources`、`default_rule_source` 和 `rule_sources` 保存来源及规则级出处，RPC 通过 `rules_sources` 返回来源列表。
 
 ## 筛选策略与已知收益
+
+R10 只将 `cu-cn-north00002.gala.convection.cn` 精确归入 `community:icloud`，显示为 iCloud。依据是公开的 iCloud Drive 上传复测记录。此规则不覆盖父域、同级节点、子域或其他厂商的共享存储域名。Netify 明确识别的应用和 VPN 协议优先。这个标签用于标注服务关联，不能单凭它推断具体 App、文件、账户或是否为设备备份。[公开复测记录](https://github.com/ProxymanApp/Proxyman/issues/594)
 
 DLC 常规导入仍跳过泛分类、广告标记、include/regexp/keyword 等不适合直接做归属的条目。部分 AI 服务仅出现在 `category-ai-cn` 和 `category-ai-!cn` 中，此次通过 `build_rules.py` 的 `REVIEWED_DLC_SERVICES` 定向补入其中 52 条已审查域名，覆盖 Kimi/Moonshot、Qwen、MiniMax、Mistral、OpenRouter、Ollama、Midjourney、GLM、Kling AI、Dify 等服务。未整批导入类别或展开 include；`reviewed_rule_files` 记录每条补充规则的来源文件。若上游删掉白名单域名，构建失败，须重新审查。
 
@@ -35,4 +38,4 @@ python3 build_rules.py /path/to/DLC_CHECKOUT /path/to/output-rules \
 --nextdns-revision 4b73ad9798dc4f75842c9e21c1c45b04be524412
 ```
 
-显式版本参数用于记录归档来源，不替代下载来源核验。输出应同时包含 community-rules.json、COMMUNITY-LICENSE、NEXTDNS-LICENSE。未提供 NextDNS 源时只构建 DLC；运行时不联网下载或订阅，不自动信任未来上游变更。更新白名单必须复核冲突、许可和回归测试。
+显式版本参数用于记录归档来源。完整构建应同时输出 `community-rules.json`、`COMMUNITY-LICENSE` 和 `NEXTDNS-LICENSE`。构建器在处理 DLC 和可选的 NextDNS 数据之后调用 `add_reviewed_endpoints()`，将精确主机名及 `betterdpi-reviewed` 来源写入规则库。若上游已有重叠归属，构建会停止，要求重新审核。省略 NextDNS 时仍会加入人工复核的端点。运行时只读取本地规则。

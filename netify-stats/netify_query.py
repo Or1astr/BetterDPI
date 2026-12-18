@@ -3,6 +3,7 @@ from copy import copy
 from heapq import nsmallest
 
 from netify_classify import APP_NAME_MSGIDS, PROTOCOL_LOOKUP
+from netify_storage import protocol_path
 
 
 # Search the small set of names translated by the built-in UI without loading
@@ -27,12 +28,21 @@ def _counts(**labels):
     return dict(upload=0, download=0, flows=0, **labels)
 
 
-def _add_device(devices, mac, ip, upload, download, flows):
+def _add_path(item, link, upload, download, flows):
+    if link and upload+download:
+        paths = item.setdefault('tunnel_paths', {})
+        if link not in paths:
+            paths[link] = _counts()
+        _add(paths[link], upload, download, flows)
+
+
+def _add_device(devices, mac, ip, upload, download, flows, link=None):
     if mac not in devices:
         devices[mac] = _counts(mac=mac, ip=ip or '')
     item = devices[mac]
     item['ip'] = max(item['ip'], ip or '')
     _add(item, upload, download, flows)
+    _add_path(item, link, upload, download, flows)
 
 
 def _detail_rows(db, table, columns, where, args, native_column, keys):
@@ -62,13 +72,13 @@ def normalize_filters(identification='', search='', application=''):
 
 def aggregate(db, start, device, now, classifier, names, latest_ips,
               app_page, device_page, sort_key, direction, expanded, end=None,
-              identification='', search='', application=''):
+              identification='', search='', application='', *, hourly_timeline=True):
     identification, search, application = normalize_filters(identification, search, application)
     filtered = bool(identification or search or application)
     try:
         return _aggregate(db, start, device, now, classifier, names, latest_ips,
                           app_page, device_page, sort_key, direction, expanded, end,
-                          identification, search, application, filtered)
+                          identification, search, application, filtered, hourly_timeline)
     finally:
         if filtered:
             db.execute('DROP TABLE IF EXISTS temp.netify_selected_groups')
@@ -76,7 +86,7 @@ def aggregate(db, start, device, now, classifier, names, latest_ips,
 
 def _aggregate(db, start, device, now, classifier, names, latest_ips,
                app_page, device_page, sort_key, direction, expanded, end,
-               identification, search, application, filtered):
+               identification, search, application, filtered, hourly_timeline):
     normalized = bool(db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hourly_data'").fetchone())
     host_ids = normalized and any(row[1] == 'host_id' for row in
@@ -85,6 +95,12 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
         'SELECT id,mac,ip FROM traffic_devices')) if normalized else {}
     native_labels = dict(db.execute('SELECT id,value FROM traffic_apps')) if normalized else {}
     protocol_labels = dict(db.execute('SELECT id,value FROM traffic_protocols')) if normalized else {}
+    paths = {}
+    for key, label in protocol_labels.items():
+        protocol_labels[key], link = protocol_path(label)
+        if link:
+            paths[key] = link
+    route_totals = {}
     table = 'hourly_data' if normalized else 'hourly'
     native_column = 'app_id' if normalized else 'application'
     protocol_column = 'protocol_id' if normalized else 'protocol'
@@ -197,6 +213,7 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
         if app not in apps:
             apps[app] = _counts(id=app, identification_level=classifier.identification_level(app))
         _add(apps[app], upload, download, flows)
+        _add_path(apps[app], paths.get(protocol_key), upload, download, flows)
         if app in requested:
             detail_members[(native_key, protocol_key, host_key)] = app
             if host and host.lower() != 'unknown':
@@ -223,18 +240,32 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
     # One grouping supplies device totals and the timeline. The time-leading
     # primary key serves whole-network reads; schema 3's device-leading index
     # lets SQLite restrict a single-device read before aggregating its hours.
+    select_devices = group_devices = device_columns
+    if paths:
+        # Apply the same filters to the subset. Only labelled protocol IDs
+        # split a device/hour, so there is no second pass over hourly_data.
+        ids = ','.join(str(int(k)) for k in paths)
+        select_devices += ',CASE WHEN protocol_id IN ('+ids+') THEN protocol_id END AS path_id'
+        group_devices += ',path_id'
     for row in db.execute('SELECT bucket,%s,%s FROM %s WHERE %s GROUP BY bucket,%s' %
-                          (device_columns, sums, table, where, device_columns), args):
+                          (select_devices, sums, table, where, group_devices), args):
+        link = None
         if normalized:
-            bucket, key, upload, download, flows = row
+            if paths:
+                bucket, key, path_id, upload, download, flows = row
+                link = paths.get(path_id)
+            else:
+                bucket, key, upload, download, flows = row
             mac, ip = device_labels[key]
         else:
             bucket, mac, ip, upload, download, flows = row
-        _add_device(devices, mac, ip, upload, download, flows)
+        _add_device(devices, mac, ip, upload, download, flows, link)
+        _add_path(route_totals, link, upload, download, flows)
         _add(total, upload, download, flows)
-        hour = hour_totals.setdefault(bucket, [0, 0])
-        hour[0] += upload
-        hour[1] += download
+        if hourly_timeline:
+            hour = hour_totals.setdefault(bucket, [0, 0])
+            hour[0] += upload
+            hour[1] += download
 
     if include_archive:
         archive_where, archive_args = '', []
@@ -257,14 +288,17 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
             if app not in apps:
                 apps[app] = _counts(id=app, identification_level=classifier.identification_level(app))
             _add(apps[app], upload, download, flows)
+            link = paths.get(protocol_key)
+            _add_path(apps[app], link, upload, download, flows)
+            _add_path(route_totals, link, upload, download, flows)
             apps[app]['has_archived_data'] = True
             mac, ip = device_labels[key]
-            _add_device(devices, mac, ip, upload, download, flows)
+            _add_device(devices, mac, ip, upload, download, flows, link)
             _add(total, upload, download, flows)
             _add(archived_total, upload, download, flows)
             if app in requested:
                 members = archive_devices.setdefault(app, {})
-                _add_device(members, mac, ip, upload, download, flows)
+                _add_device(members, mac, ip, upload, download, flows, link)
 
     # Reuse completed application aggregates before pagination, rather than
     # incrementing coverage again for every host/protocol row. This is tiny for
@@ -310,30 +344,28 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
             app = detail_members.get((native_key, protocol_key, host_key))
             if app not in selected:
                 continue
-            _add_device(app_devices[app], mac, ip, upload, download, flows)
+            _add_device(app_devices[app], mac, ip, upload, download, flows, paths.get(protocol_key))
         for app, row in selected.items():
             row['hosts'] = nsmallest(5, detail_hosts.get(app, {}).values(), key=lambda x:(-x['upload']-x['download'],x['name']))
             row['devices'] = sorted(app_devices[app].values(), key=lambda x:(-x['upload']-x['download'],x['mac']))
             for item in row['devices']:
                 label_device(item)
 
-    hours = [(bucket, *values) for bucket, values in sorted(hour_totals.items())]
-    first = hours[0][0] if hours else now//3600*3600
+    current_hour = now//3600*3600
+    first = min(hour_totals, default=current_hour)
     # A wall-clock correction can leave retained buckets ahead of now. An
     # all-history timeline must include them rather than silently drop bytes
     # already included in its totals. Bounded queries filter them in SQL.
-    last = max(now//3600*3600, hours[-1][0]) if hours else now//3600*3600
+    last = max(current_hour, max(hour_totals, default=current_hour))
     step = 3600*max(1, ((last-first)//3600+23)//24)
     while last//step-first//step+1 > 24:
         step += 3600
     timeline = {bucket:{'bucket':bucket,'download':0,'upload':0}
-                for bucket in range(first//step*step, last//step*step+1, step)} if hours else {}
-    for hour, upload, download in hours:
-        group = hour//step*step
-        if group not in timeline:
-            continue
-        timeline[group]['download'] += download
-        timeline[group]['upload'] += upload
+                for bucket in range(first//step*step, last//step*step+1, step)} if hour_totals else {}
+    for hour, (upload, download) in hour_totals.items():
+        group = timeline[hour//step*step]
+        group['upload'] += upload
+        group['download'] += download
 
     if normalized:
         choice_ips = {}
@@ -346,6 +378,7 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
         ip = latest_ips.get(mac, choice_ips[mac]) or ''
         choices.append({'mac': mac, 'ip': ip, 'name': names.get(mac, names.get(ip, mac))})
     return {'total':total,'classification_coverage':coverage,
+            'tunnel_paths':route_totals.get('tunnel_paths', {}),
             'archived_total':archived_total,
             'vpn_total':{key:apps.get('protocol:vpn', {}).get(key, 0) for key in ('upload','download','flows')},
             'history_compacted':bool(has_archive and db.execute('SELECT 1 FROM traffic_archive LIMIT 1').fetchone()),

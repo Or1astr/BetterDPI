@@ -1,5 +1,8 @@
 import os
 import json
+import sqlite3
+import ipaddress
+import struct
 import tempfile
 import time
 import unittest
@@ -9,10 +12,39 @@ from unittest.mock import patch
 
 import netify_collector as collector
 import netify_storage as storage
-from netify_proxy import RedirectMap
+from netify_proxy import RedirectMap, connection_events
 
 
 class ProxyTest(unittest.TestCase):
+    def test_conntrack_event_decoder_limits_tuple_scope(self):
+        def attr(kind, value):
+            return struct.pack('=HH', len(value)+4, kind) + value + bytes((-len(value))%4)
+        def packet(src, dst, kind, zone):
+            a, b = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+            index, family = (1,2) if a.version == 4 else (3,10)
+            def side(x,y,sp,dp):
+                ip = attr(index,x.packed) + attr(index+1,y.packed)
+                ports = attr(1,bytes([17])) + attr(2,struct.pack('!H',sp)) + attr(3,struct.pack('!H',dp))
+                return attr(0x8001,ip) + attr(0x8002,ports)
+            body = bytes([family,0,0,0]) + attr(1,side(a,b,8000,9000)) + attr(2,side(b,a,9000,8000))
+            body += attr(18,struct.pack('!H',zone))
+            return struct.pack('=IHHII',16+len(body),kind,0x400 if kind == 0x100 else 0,0,0)+body
+        one = packet('192.0.2.1','198.51.100.1',0x100,0)
+        two = packet('2001:db8::1','2001:db8::2',0x102,0)
+        excluded = packet('192.0.2.1','198.51.100.1',0x100,1)
+        # The fixture carries Linux AF_INET6 (10), which differs on macOS.
+        def linux_ntop(family, raw):
+            self.assertEqual(family, 2 if len(raw) == 4 else 10)
+            return str(ipaddress.ip_address(raw))
+        with patch('netify_proxy.socket.inet_ntop', side_effect=linux_ntop):
+            events = list(connection_events(one+two+excluded))
+        self.assertEqual(len(events),2)
+        self.assertEqual(events[0][1][0],('192.0.2.1','198.51.100.1','8000','9000'))
+        self.assertEqual(events[1][1][1],('2001:db8::2','2001:db8::1','9000','8000'))
+        self.assertEqual([e[2:] for e in events],[(False,True),(True,False)])
+        with self.assertRaises(ValueError):
+            list(connection_events(one[:-3]))
+
     @contextmanager
     def collector(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(collector, 'DATA_DIR', directory), patch.object(collector, 'RUNTIME_DIR', directory), patch.object(collector, 'DB_PATH', os.path.join(directory, 'stats.db')), patch.object(collector, 'EXPORT_PATH', os.path.join(directory, 'export.json')):
@@ -120,6 +152,110 @@ class ProxyTest(unittest.TestCase):
         entries = dict(RedirectMap.parse(line, {7892}))
         self.assertEqual(entries[(6,'2001:db8::1',7892,'2001:db8::2',12345)]['client'], '2001:db8::2')
 
+    def test_failed_first_write_preserves_previous_event_and_counts_retry_once(self):
+        with self.collector() as instance:
+            instance.update_metadata(self.metadata('first'))
+            instance.add_stats(self.stats('first', upload=5, download=7), 7200)
+            new = self.metadata('second')
+            new['flow'].update(ip_protocol=6, local_port=12345, other_port=443, local_mac='02:00:00:00:00:02')
+            instance.update_metadata(new)
+            cand = next(iter(instance.original_candidates.values()))
+            with patch.object(instance.writer, 'write', side_effect=sqlite3.OperationalError('simulated write failure')):
+                with self.assertRaises(sqlite3.OperationalError):
+                    instance.add_stats(self.stats('second'), 7201)
+            self.assertFalse(instance.has_seen(7200, 'br-lan', 'second'))
+            self.assertIsNone(instance.db.execute('SELECT 1 FROM device_latest WHERE mac=?', (new['flow']['local_mac'],)).fetchone())
+            self.assertEqual(cand['entries'], {})
+            self.assertEqual((instance.upload, instance.download, instance.events), (5, 7, 1))
+            instance.add_stats(self.stats('second', upload='100', download='200'), 7201)
+            instance.minutes.flush(7202)
+            self.assertEqual(instance.db.execute('SELECT SUM(upload),SUM(download),SUM(flows) FROM hourly').fetchone(), (105, 207, 2))
+            self.assertEqual(instance.db.execute('SELECT SUM(upload),SUM(download) FROM device_minutes').fetchone(), (105, 207))
+            self.assertEqual(list(cand['entries'].values()), [(100, 1)])
+
+    def test_shared_savepoint_rolls_back_dimensions_and_references_on_late_error(self):
+        with self.collector() as instance:
+            db = instance.db
+            instance.update_metadata(self.metadata('one'))
+            instance.add_stats(self.stats('one'), 7200)
+            original = db.execute('SELECT * FROM hourly_label_refs').fetchall()
+            other = self.metadata('two')
+            other['flow'].update(local_mac='02:00:00:00:00:03', host_server_name='other.example')
+            instance.update_metadata(other)
+            db.execute("""CREATE TEMP TRIGGER reject_latest AFTER INSERT ON device_latest
+                          BEGIN SELECT RAISE(ABORT, 'failed after hourly write'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'failed after hourly'):
+                instance.add_stats(self.stats('two'), 7201)
+            self.assertEqual(db.execute('SELECT * FROM hourly_label_refs').fetchall(), original)
+            for table in ('hourly_data', 'traffic_devices', 'traffic_hosts', 'temp.seen_flows'):
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM ' + table).fetchone(), (1,))
+            self.assertFalse(instance.writer.cache)
+            db.execute('DROP TRIGGER reject_latest')
+            instance.add_stats(self.stats('two'), 7201)
+            self.assertEqual(db.execute('SELECT SUM(refs) FROM hourly_label_refs').fetchone(), (2,))
+            with patch.object(collector, 'write_snapshot'):
+                instance.write_status()
+            self.assertEqual(instance.dedup_entries, 2)
+
+    def test_late_proxy_correction_can_retry_both_hours_after_a_write_error(self):
+        with self.collector() as instance:
+            message = self.metadata('original')
+            message['flow'].update(ip_protocol=6, local_port=12345, other_port=443)
+            instance.update_metadata(message)
+            for when in (7199, 7201):
+                instance.add_stats(self.stats('original'), when)
+            connection = (6, '10.1.1.2', 12345, '203.0.113.4', 443)
+            def fail_second_hour(db, row, **kw):
+                if row[0] == 7200:
+                    raise sqlite3.OperationalError('simulated correction failure')
+                return storage.correct_hourly(db, row, **kw)
+            with patch.object(collector, 'correct_hourly', side_effect=fail_second_hour):
+                with self.assertRaises(sqlite3.OperationalError):
+                    instance.reconcile_original('br-lan', connection)
+            self.assertEqual(instance.db.execute('SELECT upload FROM hourly ORDER BY bucket').fetchall(), [(100,), (100,)])
+            self.assertEqual(instance.upload, 200)
+            self.assertFalse(instance.has_seen(3600, 'br-lan', connection))
+            instance.reconcile_original('br-lan', connection)
+            instance.reconcile_original('br-lan', connection)
+            instance.minutes.flush(7202)
+            self.assertEqual(instance.upload, 0)
+            for table in ('hourly', 'device_minutes'):
+                self.assertEqual(instance.db.execute('SELECT SUM(upload),SUM(download) FROM ' + table).fetchone(), (0, 400))
+
+    def test_invalid_lan_counters_never_advance_dedup_or_other_direction(self):
+        with self.collector() as instance:
+            instance.update_metadata(self.metadata('test'))
+            for bad in (-1, True, 1.5, 2**63, str(2**63)):
+                with self.subTest(counter=bad), self.assertRaises(ValueError):
+                    instance.add_stats(self.stats('test', upload=bad, download=9), 7200)
+            self.assertFalse(instance.has_seen(7200, 'br-lan', 'test'))
+            self.assertEqual((instance.upload, instance.download, len(instance.minutes.pending)), (0, 0, 0))
+            instance.add_stats(self.stats('test', upload='17', download='9'), 7200)
+            self.assertEqual(instance.db.execute('SELECT upload,download,flows FROM hourly').fetchone(), (17, 9, 1))
+
+    def test_lan_metadata_caps_recover_evicted_flow_without_recounting(self):
+        with self.collector() as instance, patch.object(collector, 'LAN_METADATA_LIMIT', 2):
+            now = int(time.time())
+            for digest in ('a', 'b', 'c'):
+                instance.update_metadata(self.metadata(digest))
+                instance.add_stats(self.stats(digest), now)
+            self.assertEqual((list(instance.flows), instance.metadata_evictions), ([('br-lan', 'b'), ('br-lan', 'c')], 1))
+            instance.add_stats(self.stats('a'), now)
+            self.assertEqual(len(instance.pending_stats), 1)
+            instance.update_metadata(self.metadata('a'))
+            self.assertEqual((len(instance.pending_stats), instance.recovered_stats), (0, 1))
+            self.assertEqual(instance.db.execute('SELECT SUM(upload),SUM(download),SUM(flows) FROM hourly').fetchone(), (400, 800, 3))
+            for digest in ('local-a', 'local-b', 'local-c'):
+                message = self.metadata(digest)
+                message['flow']['other_type'] = 'local'
+                instance.update_metadata(message)
+            self.assertEqual((len(instance.excluded), instance.excluded_evictions), (2, 1))
+            instance.add_stats(self.stats('local-a'), now)
+            message['flow']['digest'] = 'local-a'
+            instance.update_metadata(message)
+            self.assertEqual(len(instance.pending_stats), 0)
+            self.assertEqual(instance.upload, 400)
+
     def test_non_tcp_metadata_does_not_scan_tcp_conntrack(self):
         mapping = RedirectMap()
         with patch.object(mapping, 'refresh') as refresh:
@@ -128,6 +264,79 @@ class ProxyTest(unittest.TestCase):
             refresh.assert_not_called()
             mapping.lookup({'ip_protocol': 6})
             refresh.assert_called_once()
+
+    def test_proxy_listener_prefilter_and_shared_wan_parse(self):
+        import io
+        import netify_proxy as proxy
+        redirected = ('ipv4 2 tcp 6 100 src=192.0.2.2 dst=203.0.113.4 sport=12345 dport=443 '
+                      'src=192.0.2.1 dst=192.0.2.2 sport=7892 dport=12345')
+        direct = ('ipv4 2 udp 17 100 src=192.0.2.2 dst=203.0.113.4 sport=2222 dport=443 '
+                  'src=203.0.113.4 dst=198.51.100.1 sport=443 dport=4567')
+        rows = redirected + '\n' + direct
+        mapping = RedirectMap()
+        mapping.ports = {7892}
+        mapping.ports_updated = 1000
+        mapping.clients['192.0.2.2'] = ('client', 1000)
+        with patch.object(proxy, '_tuples', wraps=proxy._tuples) as parsed, \
+                patch.object(proxy.time, 'monotonic', return_value=1000) as clock, \
+                patch('netify_proxy.open', side_effect=lambda *_: io.StringIO(rows)), \
+                patch.object(proxy,'outbound_socket_snapshot', return_value='tcp 0 0 0.0.0.0:7892 0.0.0.0:* LISTEN 1/mihomo'):
+            mapping.refresh()
+            self.assertEqual(parsed.call_count, 1)
+            self.assertEqual(len(mapping.entries), 4)
+            clock.return_value = 1001
+            mapping.want_egress = True
+            mapping.refresh()
+            self.assertEqual(parsed.call_count, 3)
+            self.assertEqual(len(mapping.entries), 4)
+            self.assertEqual(len(mapping.egress_entries), 2)
+
+    def test_old_tcp_hour_expires_while_the_connection_is_still_active(self):
+        with self.collector() as instance, patch.object(collector.time, 'monotonic', return_value=100) as clock:
+            message = self.metadata('long-lived')
+            message['flow'].update(ip_protocol=6, local_port=12345, other_port=443)
+            instance.update_metadata(message)
+            instance.add_stats(self.stats('long-lived'), received_at=7199)
+            self.assertEqual(set(instance.archive_guard()), {3600})
+            clock.return_value += collector.PENDING_TTL - 1
+            instance.add_stats(self.stats('long-lived'), received_at=7258)
+            self.assertEqual(set(instance.archive_guard()), {3600, 7200})
+            clock.return_value += 2
+            instance.expire_original_candidates()
+            self.assertEqual(len(instance.original_candidates), 1)
+            self.assertEqual(set(instance.archive_guard()), {7200})
+
+    def test_three_second_commits_keep_writer_ids_until_dictionary_gc(self):
+        with self.collector() as instance, patch.object(collector, 'write_snapshot'), \
+                patch.object(instance.accounting, 'sample') as sample, \
+                patch.object(instance.writer, 'clear_cache', wraps=instance.writer.clear_cache) as clear, \
+                patch.object(collector.time, 'time', return_value=7201), \
+                patch.object(collector.time, 'monotonic', return_value=instance.last_commit) as clock:
+            instance.update_metadata(self.metadata('one'))
+            traces = []
+            instance.db.set_trace_callback(traces.append)
+            for _ in range(3):
+                instance.add_stats(self.stats('one'), received_at=7201)
+                clock.return_value += 3
+                instance.maintenance()
+                self.assertFalse(instance.db.in_transaction)
+                self.assertEqual(instance.dedup_entries, 1)
+                self.assertTrue(instance.writer.cache)
+            instance.db.set_trace_callback(None)
+            self.assertEqual(sample.call_count, 3)
+            self.assertEqual(clear.call_count, 0)
+            self.assertFalse(any('COUNT(*) FROM temp.seen_flows' in sql for sql in traces))
+            self.assertEqual(instance.db.execute('SELECT upload,flows FROM hourly_data').fetchone(), (300, 1))
+            instance.db.execute("INSERT INTO traffic_hosts(value,lookup_hash) VALUES ('unused',X'00')")
+            instance.db.commit()
+            instance.storage = storage.StoragePolicy(instance.db, collector.DB_PATH)
+            instance.storage.maintain(limit=0)
+            self.assertEqual(instance.storage.take_pruned_buckets(), ())
+            instance.sync_retention()
+            self.assertEqual(clear.call_count, 1)
+            self.assertFalse(instance.writer.cache)
+            instance.forget_bucket(7200)
+            self.assertEqual(instance.dedup_entries, 0)
 
     def test_original_metadata_before_redirect_map_does_not_double_count(self):
         line = ('ipv4 2 tcp 6 100 src=10.1.1.2 dst=203.0.113.4 '

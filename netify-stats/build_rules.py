@@ -118,6 +118,22 @@ def add_nextdns(source, exact, suffix, labels):
     return added
 
 
+def add_reviewed_endpoints(compiled):
+    # Publicly observed iCloud Drive upload endpoint. Its parent and sibling
+    # hosts, and other tenants of the same storage provider, are unclassified.
+    host = 'cu-cn-north00002.gala.convection.cn'
+    if has_ownership(host, compiled['exact'], compiled['suffix']):
+        raise ValueError('Review overlapping iCloud endpoint ownership: ' + host)
+    compiled['labels']['icloud'] = 'iCloud'
+    compiled['exact'][host] = ['icloud']
+    compiled['rule_sources']['exact'][host] = 'betterdpi-reviewed'
+    compiled['sources'].append({
+        'id': 'betterdpi-reviewed', 'name': 'BetterDPI (observed endpoint)',
+        'repo': 'https://github.com/ProxymanApp/Proxyman/issues/594',
+        'revision': '2022-12-09', 'rules': 1,
+    })
+
+
 def build(source, destination, revision=None, nextdns_source=None, nextdns_revision=None):
     revision = source_revision(source, revision)
     exact, suffix, labels = {}, {}, {}
@@ -162,13 +178,14 @@ def build(source, destination, revision=None, nextdns_source=None, nextdns_revis
                 'rule_sources': {'exact': {}, 'suffix': extra},
                 'exact': {k: sorted(v) for k, v in exact.items()},
                 'suffix': {k: sorted(v) for k, v in suffix.items()}, 'skipped': skipped}
+    add_reviewed_endpoints(compiled)
     destination.mkdir(parents=True, exist_ok=True)
     blob = json.dumps(compiled, ensure_ascii=False, separators=(',', ':')).encode()
     (destination / 'community-rules.json').write_bytes(blob)
     (destination / 'COMMUNITY-LICENSE').write_bytes((source / 'LICENSE').read_bytes())
     if nextdns_source is not None:
         (destination / 'NEXTDNS-LICENSE').write_bytes((nextdns_source / 'LICENSE').read_bytes())
-    print(json.dumps({'revision': revision, 'rules': len(exact)+len(suffix),
+    print(json.dumps({'revision': revision, 'rules': len(compiled['exact'])+len(compiled['suffix']),
                       'sources': sources, 'bytes': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()}))
 
 

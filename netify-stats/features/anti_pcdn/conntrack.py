@@ -9,6 +9,9 @@ import secrets
 import socket
 import struct
 import time
+from functools import lru_cache
+
+TUPLE_CACHE_SIZE = 4096
 
 
 class IdentityError(ValueError):
@@ -32,18 +35,19 @@ def attribute(kind, value):
 
 def attributes(data):
     result = {}
-    while data:
-        if len(data) < 4:
+    offset = 0
+    length = len(data)
+    while offset < length:
+        if length - offset < 4:
             raise IdentityError("truncated netlink attribute")
-        size, kind = struct.unpack_from("=HH", data)
+        size, kind = struct.unpack_from("=HH", data, offset)
         kind &= 0x3fff
-        if size < 4 or size > len(data) or kind in result:
+        if size < 4 or offset + size > length or kind in result:
             raise IdentityError("invalid or duplicate netlink attribute")
-        result[kind] = data[4:size]
-        padded = (size + 3) & ~3
-        if padded > len(data):
+        result[kind] = data[offset+4:offset+size]
+        offset += (size + 3) & ~3
+        if offset > length:
             raise IdentityError("truncated netlink padding")
-        data = data[padded:]
     return result
 
 
@@ -53,16 +57,23 @@ def integer(data, size):
     return int.from_bytes(data, "big")
 
 
+@lru_cache(maxsize=1024)
+def _address(value):
+    parsed = ipaddress.ip_address(value)
+    return parsed.version, str(parsed)
+
+
 def flow_tuple(row):
     try:
-        src, dst = ipaddress.ip_address(row["ip"]), ipaddress.ip_address(row["peer"])
+        version, src = _address(row["ip"])
+        other_version, dst = _address(row["peer"])
         proto, sport, dport = row["proto"], row["sport"], row["dport"]
-        if (src.version != dst.version or type(proto) is not int or proto not in (6, 17)
+        if (version != other_version or type(proto) is not int or proto not in (6, 17)
                 or any(type(p) is not int or not 1 <= p <= 65535 for p in (sport, dport))):
             raise ValueError()
     except (KeyError, TypeError, ValueError):
         raise IdentityError("an exact TCP/UDP five tuple is required") from None
-    return src.version, proto, str(src), sport, str(dst), dport
+    return version, proto, src, sport, dst, dport
 
 
 def tuple_attribute(identity):
@@ -73,20 +84,23 @@ def tuple_attribute(identity):
     return attribute(0x8001, addresses) + attribute(0x8002, ports)
 
 
-def decode_tuple(data, version):
+def decode_tuple(data, version, *, transport_only=False):
     fields = attributes(data)
+    ports = attributes(fields.get(2, b""))
+    if transport_only and ports.get(1) not in (b'\x06', b'\x11'):
+        return None
     if fields.get(3, b"\0\0") != b"\0\0":
         raise IdentityError("non-default conntrack zone")
-    addresses, ports = attributes(fields.get(1, b"")), attributes(fields.get(2, b""))
+    addresses = attributes(fields.get(1, b""))
     try:
-        src = ipaddress.ip_address(addresses[1 if version == 4 else 3])
-        dst = ipaddress.ip_address(addresses[2 if version == 4 else 4])
+        src_version, src = _address(addresses[1 if version == 4 else 3])
+        dst_version, dst = _address(addresses[2 if version == 4 else 4])
     except (KeyError, ValueError):
         raise IdentityError("invalid conntrack address") from None
-    if src.version != version or dst.version != version:
+    if src_version != version or dst_version != version:
         raise IdentityError("conntrack address family mismatch")
-    return (version, integer(ports.get(1), 1), str(src), integer(ports.get(2), 2),
-            str(dst), integer(ports.get(3), 2))
+    return (version, integer(ports.get(1), 1), src, integer(ports.get(2), 2),
+            dst, integer(ports.get(3), 2))
 
 
 def response_payload(packet, sender, flags, sequence, expected_type):
@@ -107,11 +121,11 @@ def response_payload(packet, sender, flags, sequence, expected_type):
     return packet[16:size]
 
 
-def query(protocol, kind, payload, expected_type):
+def query(protocol, kind, payload, expected_type, timeout=0.15):
     sequence = secrets.randbits(32) or 1
     request = struct.pack("=IHHII", 16 + len(payload), kind, 1, sequence, 0) + payload
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, protocol) as sock:
-        sock.settimeout(0.15)
+        sock.settimeout(timeout)
         sock.bind((0, 0))
         sock.sendto(request, (0, 0))
         packet, _ancillary, flags, sender = sock.recvmsg(65536)
@@ -157,13 +171,13 @@ def reverse(identity):
     return identity[:2] + identity[4:6] + identity[2:4]
 
 
-def lookup(row):
+def lookup(row, timeout=0.15):
     identity = flow_tuple(row)
     family = socket.AF_INET if identity[0] == 4 else socket.AF_INET6
     for direction, original in (("original", identity), ("reply", reverse(identity))):
         payload = struct.pack("!BBH", family, 0, 0) + attribute(0x8001, tuple_attribute(original))
         try:
-            result = decode_conntrack(query(12, 0x101, payload, 0x100), original)
+            result = decode_conntrack(query(12, 0x101, payload, 0x100, timeout), original)
         except TupleMismatch:
             # CT_GET may resolve a reply tuple even when CTA_TUPLE_ORIG was
             # supplied. Re-query the inverse and fully validate that original.
@@ -177,9 +191,12 @@ def lookup(row):
         result["lan_direction"] = direction
         original_bytes = result.pop("original_bytes", None)
         reply_bytes = result.pop("reply_bytes", None)
-        upload = original_bytes if direction == "original" else reply_bytes
+        upload, download = ((original_bytes, reply_bytes) if direction == "original" else
+                            (reply_bytes, original_bytes))
         if upload is not None:
             result['upload_bytes'] = upload
+        if download is not None:
+            result['download_bytes'] = download
         return result
 
 
@@ -205,7 +222,45 @@ def neighbour(ip, interface):
     return decode_neighbour(query(0, 30, payload, 28), address, ifindex)
 
 
-def counter_record(payload):
+@lru_cache(maxsize=TUPLE_CACHE_SIZE)
+def _snapshot_tuple(data, version):
+    # The key is the complete immutable tuple attribute. IDs, traffic counters,
+    # marks and offload state live outside it and are checked on every dump.
+    return decode_tuple(data, version, transport_only=True)
+
+
+def _dump_layout(version, tcp):
+    """Compile the common ctnetlink layouts, retaining every attribute header.
+
+    Headers are native-endian, numeric payloads are network-endian. A zone,
+    different attribute order, padding change or extension takes the general
+    parser. Never use an offset based only on the message's length.
+    """
+    size = '48s' if version == 4 else '72s'
+    shape = [(0x8001, size), (0x8002, size), (3, 'I'), (8, 'I'), (12, 'I'),
+             (11, '4x'), (7, '4x')]
+    if tcp:
+        shape.append((0x8004, '44x'))
+    shape += [(0x8009, '24s'), (0x800a, '24s')]
+    headers = tuple(struct.pack('=HH', 4 + struct.calcsize('!'+fmt), kind) for kind, fmt in shape)
+    # Zero-length strings keep the header and payload positions alternating.
+    decoder = struct.Struct('!4x' + ''.join('4s'+fmt+('0s' if fmt.endswith('x') else '')
+                                            for _, fmt in shape))
+    return (version, decoder.size), (decoder.unpack, headers)
+
+
+_DUMP_LAYOUTS = dict(_dump_layout(v, tcp) for v in (4, 6) for tcp in (False, True))
+_PACKETS = struct.pack('=HH', 12, 1)
+_BYTES = struct.pack('=HH', 12, 2)
+
+
+def _count_bytes(raw):
+    if len(raw) == 24 and raw[:4] == _PACKETS and raw[12:16] == _BYTES:
+        return struct.unpack_from('!Q', raw, 16)[0]
+    return integer(attributes(raw).get(2), 8)
+
+
+def counter_record(payload, *, include=None, cache_tuples=True):
     """Decode counters, preserving the kernel ID across tuple incarnations.
 
     Unsupported protocols/zones, untracked entries and missing accounting are
@@ -216,36 +271,55 @@ def counter_record(payload):
     version = {socket.AF_INET: 4, socket.AF_INET6: 6}.get(payload[0])
     if version is None:
         return None
-    fields = attributes(payload[4:])
-    if fields.get(18, b'\0\0') != b'\0\0':
+    layout = _DUMP_LAYOUTS.get((version, len(payload)))
+    if layout:
+        values = layout[0](payload)
+        if values[::2] != layout[1]:
+            layout = None
+    if layout:
+        data, response, status, mark, identifier = values[1:10:2]
+        sent, received = values[-3], values[-1]
+    else:
+        fields = attributes(payload[4:])
+        if fields.get(18, b'\0\0') != b'\0\0':
+            return None
+        data = fields.get(1, b'')
+        response = fields.get(2, b'')
+    original = (_snapshot_tuple(data, version) if cache_tuples and len(data) <= 128
+                else decode_tuple(data, version, transport_only=True))
+    if original is None:
         return None
-    proto = attributes(attributes(fields.get(1, b'')).get(2, b'')).get(1)
-    if proto not in (b'\x06', b'\x11'):
-        return None
-    status = integer(fields.get(3), 4)
+    if not layout:
+        status = integer(fields.get(3), 4)
     if not status & 8 or status & ((1 << 9) | (1 << 12)):
         return None
-    if 9 not in fields or 10 not in fields:
-        return None
-    identifier = integer(fields.get(12), 4)
+    if not layout:
+        if 9 not in fields or 10 not in fields:
+            return None
+        identifier = integer(fields.get(12), 4)
+        mark = fields.get(8, b'\0' * 4) != b'\0' * 4
+        sent, received = fields[9], fields[10]
     if not identifier:
         return None
-    original, reply = (decode_tuple(fields.get(key, b''), version) for key in (1, 2))
+    reply = (_snapshot_tuple(response, version) if cache_tuples and len(response) <= 128
+             else decode_tuple(response, version, transport_only=True))
+    if reply is None:
+        raise IdentityError('invalid reply transport')
     # REDIRECT/DNAT and marked transports need different path attribution.
     # Neither is eligible for the independent fast path.
     if original[1] != reply[1] or original[4:6] != reply[2:4]:
         return None
-    excluded = bool(status & ((1 << 14) | (1 << 15))
-                    or fields.get(8, b'\0' * 4) != b'\0' * 4)
-    counters = [attributes(fields[key]) for key in (9, 10)]
-    up, down = (integer(value.get(2), 8) for value in counters)
+    if include is not None and not include(identifier, original, reply):
+        return None
+    excluded = bool(status & ((1 << 14) | (1 << 15)) or mark)
+    up, down = _count_bytes(sent), _count_bytes(received)
     # Preserve unsafe identities as revocations: a newly marked/offloaded
     # connection must lose its earlier contribution, not just disappear.
     return dict(id=identifier, tuple=original, reply=reply, upload=up, download=down,
                 excluded=excluded)
 
 
-def counter_snapshot(sock_factory=socket.socket, clock=time.monotonic):
+def counter_snapshot(sock_factory=socket.socket, clock=time.monotonic, *, include=None):
     """Bounded CT_GET dump; incomplete/interrupted dumps are rejected.
 
     This is a separate byte ledger, not input to Netify/database accounting.
@@ -275,16 +349,18 @@ def counter_snapshot(sock_factory=socket.socket, clock=time.monotonic):
             total += len(packet)
             if total > 4 * 1024 * 1024:
                 raise IdentityError('counter snapshot byte limit')
-            while packet:
-                if len(packet) < 16:
+            offset = 0
+            while offset < len(packet):
+                if len(packet)-offset < 16:
                     raise IdentityError('short counter snapshot header')
-                size, kind, message_flags, seq, _pid = struct.unpack_from('=IHHII', packet)
+                size, kind, message_flags, seq, _pid = struct.unpack_from('=IHHII', packet, offset)
                 padded = (size + 3) & ~3
-                if size < 16 or padded > len(packet) or seq != sequence or message_flags & 0x10:
+                if size < 16 or offset+padded > len(packet) or seq != sequence or message_flags & 0x10:
                     raise IdentityError('interrupted or invalid counter snapshot')
-                body, packet = packet[16:size], packet[padded:]
+                body = packet[offset+16:offset+size]
+                offset += padded
                 if kind == 3:  # NLMSG_DONE may carry a dump error.
-                    if packet or body not in (b'', b'\0' * 4):
+                    if offset != len(packet) or body not in (b'', b'\0' * 4):
                         raise IdentityError('counter snapshot completion error')
                     complete = True
                     break
@@ -297,16 +373,23 @@ def counter_snapshot(sock_factory=socket.socket, clock=time.monotonic):
     # Receive the complete dump before decoding. Python parsing time must not
     # consume the socket's 150 ms receive budget as the connection table grows.
     # Both phases together still have a hard, bounded processing budget.
-    for body in bodies:
+    def select_record(identifier, original, reply):
+        key = (identifier, original)
+        if key in seen:
+            raise IdentityError('duplicate counter identity')
+        seen.add(key)
+        return include is None or include(identifier, original, reply)
+
+    # A sequential dump larger than the LRU would evict every entry before
+    # its next lookup. Cache a bounded prefix (two tuples per row), leaving
+    # some space for churn. The tail still receives the same validation.
+    cache_rows = TUPLE_CACHE_SIZE * 7 // 16
+    for index, body in enumerate(bodies):
         if clock() - started > 0.6:
             raise SnapshotError('decode_timeout', 'counter snapshot decode timed out')
-        record = counter_record(body)
+        record = counter_record(body, include=select_record, cache_tuples=index < cache_rows)
         if clock() - started > 0.6:
             raise SnapshotError('decode_timeout', 'counter snapshot decode timed out')
         if record is not None:
-            key = (record['id'], record['tuple'])
-            if key in seen:
-                raise IdentityError('duplicate counter identity')
-            seen.add(key)
             records.append(record)
     return records

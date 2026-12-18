@@ -215,7 +215,7 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(self.journal.written, 12)
 
     def test_io_failure_does_not_escape_or_create_success_and_retries(self):
-        with patch.object(self.journal, '_append', side_effect=OSError('disk full')):
+        with patch.object(observation, 'append_journal', side_effect=OSError('disk full')):
             self.record([self.row()])
         self.assertEqual(self.journal.written, 0)
         self.assertFalse(self.journal.recent)
@@ -223,6 +223,17 @@ class ObservationTests(unittest.TestCase):
         self.record([self.row()], now=1010)
         self.assertEqual(self.journal.written, 1)
         self.assertEqual(self.journal.error, '')
+
+    def test_short_write_retries_only_the_uncommitted_record(self):
+        self.record([self.row(group='first')])
+        write = os.write
+        with patch('anti_pcdn.audit.os.write', side_effect=lambda fd, data: write(fd, data[:12])):
+            self.record([self.row(group='second')])
+        self.assertEqual([r['group'] for r in self.records()], ['first'])
+        self.assertEqual(len(self.journal.pending), 1)
+        self.journal.flush()
+        self.assertEqual(self.records(), list(self.journal.recent))
+        self.assertEqual([r['group'] for r in self.records()], ['first', 'second'])
 
     def test_real_engine_records_shadow_block_without_firewall_install_or_suppression(self):
         stream = Stream(mode='observe')

@@ -3,12 +3,12 @@ import fcntl
 import json
 import os
 import re
-import stat
 import time
+from betterdpi_files import runtime_directory, runtime_file, write_snapshot
 
 STATE_DIR = '/var/run/netify-stats-update'
 PACKAGE = 'luci-app-netify-stats'
-REPOSITORY = 'https://github.com/Or1a/BetterDPI'
+REPOSITORY = 'https://github.com/Or1astr/BetterDPI'
 MANIFEST_URL = REPOSITORY + '/releases/latest/download/update.json'
 MAX_MANIFEST = 64 * 1024
 MAX_PACKAGE = 16 * 1024 * 1024
@@ -112,16 +112,12 @@ def _path(name):
 
 
 def _private_directory():
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    info = os.lstat(STATE_DIR)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise UpdateError('status_invalid', 'Unsafe update state directory.')
-    os.chmod(STATE_DIR, 0o700)
+    runtime_directory(STATE_DIR, prepare=True)
 
 
 def _read_state():
     try:
-        fd = os.open(_path('status.json'), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = runtime_file(_path('status.json'))
         with os.fdopen(fd, 'r', encoding='utf-8') as handle:
             data = handle.read(MAX_STATE + 1)
         if len(data) > MAX_STATE:
@@ -137,18 +133,10 @@ def _read_state():
 
 
 def _write_state(state):
-    import tempfile
     data = json.dumps(state, separators=(',', ':')).encode('utf-8')
     if len(data) > MAX_STATE:
         raise UpdateError('status_invalid', 'Update state is too large.')
-    fd, path = tempfile.mkstemp(prefix='.status-', dir=STATE_DIR)
-    try:
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(data)
-        os.replace(path, _path('status.json'))
-    finally:
-        if os.path.exists(path):
-            os.unlink(path)
+    write_snapshot(_path('status.json'), data)
 
 
 def _identity(pid):

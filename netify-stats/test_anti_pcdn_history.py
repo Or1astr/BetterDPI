@@ -11,6 +11,7 @@ from test_anti_pcdn_fast import Scenario
 import test_anti_pcdn_fast as fast_tests
 from test_anti_pcdn_engine import Stream
 from anti_pcdn import conntrack as ct, history
+from anti_pcdn.fast import supporting_receivers
 from anti_pcdn.history import DistributionHistory
 from anti_pcdn.scoring import KIB, MIB
 
@@ -26,6 +27,76 @@ def learned():
 
 
 class HistoryTests(unittest.TestCase):
+    def test_unchanged_history_skips_writes_but_retries_failure_and_persists_expiry(self):
+        observer = Scenario(1).observer
+        observer.checkpoint_path = 'distribution-history.json'
+        observer.last_checkpoint = 0
+        observer.history = learned()
+        with patch.object(history, 'write_snapshot') as write:
+            observer.checkpoint(30)
+            observer.checkpoint(60)
+            self.assertEqual(write.call_count, 1)
+            observer.history.revoke(COHORT, PEERS[0])
+            write.side_effect = OSError('temporary error')
+            observer.checkpoint(90)
+            self.assertTrue(observer.history.dirty)
+            write.side_effect = None
+            observer.checkpoint(120)
+            self.assertFalse(observer.history.dirty)
+            self.assertEqual(write.call_count, 3)
+            observer.history.prune(history.WINDOW + 1)
+            observer.checkpoint(history.WINDOW + 1)
+            self.assertEqual(json.loads(write.call_args.args[1])['peers'], [])
+            observer.checkpoint(history.WINDOW + 2, force=True)
+            self.assertEqual(write.call_count, 5)
+
+    def test_parallel_growth_preserves_three_independent_samples_for_continuation(self):
+        ledger = DistributionHistory()
+        for stamp in (40, 41, 42):
+            ledger.record([(COHORT, p, 32*KIB, KIB) for p in PEERS], stamp)
+        self.assertEqual(ledger.continuation(COHORT, 3, 43, set()), (42, frozenset(PEERS)))
+        self.assertIsNone(ledger.continuation(COHORT, 40, 43, set()))
+        ledger.revoke(COHORT, PEERS[1])
+        self.assertIsNone(ledger.continuation(COHORT, 3, 43, set()))
+
+    def test_short_wave_quorum_uses_current_directions_and_distinct_other_prefixes(self):
+        ledger = learned()
+        peer = '2606:4700:1:2::1'
+        alias = '2606:4700:1:2::2'
+        # Advance beyond the previous group activity before testing the new quorum.
+        for tick in (71, 72, 73):
+            ledger.record([(COHORT, p, 32*KIB, KIB) for p in [peer, alias] + PEERS[:2]], tick)
+        row = ledger.summaries(73)[COHORT]
+        self.assertEqual(supporting_receivers(row, '11.9.0.1'), 3)
+        self.assertEqual(supporting_receivers(row, alias), 2)
+        ledger.record([(COHORT, alias, 0, MIB)], 74)
+        self.assertFalse(ledger.summaries(74)[COHORT]['recent_receivers'])
+
+    def test_quorum_excludes_the_candidates_network_and_its_own_fresh_growth(self):
+        ledger = learned()
+        peers = ['11.1.0.5', '11.1.0.6', '12.2.0.5', '13.3.0.5']
+        for tick in (71, 72, 73):
+            ledger.record([(COHORT, p, 32*KIB, 200) for p in peers], tick)
+        row = ledger.summaries(73)[COHORT]
+        self.assertEqual(supporting_receivers(row, peers[-1]), 0)  # Three others, just two networks.
+        self.assertEqual(supporting_receivers(row, peers[0]), 3)
+        ledger.record([(COHORT, peers[0], 8*KIB, 0)], 89)
+        row = ledger.summaries(89)[COHORT]
+        self.assertEqual(supporting_receivers(row, peers[0]), 0)
+        self.assertEqual(supporting_receivers(row, '16.0.0.1'), 4)
+
+    def test_short_evidence_is_volatile_and_revocable(self):
+        ledger = learned()
+        self.assertEqual(len(ledger.summaries(3)[COHORT]['recent_receivers']), 4)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'history.json')
+            ledger.save(path, 3, 1800000003, 'boot', 'policy')
+            restored = DistributionHistory()
+            self.assertTrue(restored.restore(path, 3, 1800000003, 'boot', 'policy'))
+            self.assertFalse(restored.summaries(3)[COHORT]['recent_receivers'])
+        ledger.revoke(COHORT, PEERS[0])
+        self.assertTrue(all((COHORT, PEERS[0]) not in rows for _, rows in ledger.recent))
+        self.assertFalse(ledger.summaries(25)[COHORT]['recent_receivers'])
     def test_ready_without_waiting_and_expires_with_both_directions(self):
         ledger = learned()
         self.assertTrue(ledger.summaries(3)[COHORT]['ready'])
@@ -83,7 +154,7 @@ class CrossPortTests(unittest.TestCase):
     def test_port_rotation_joins_but_clients_apps_and_hosts_remain_separate(self):
         stream = Stream()
         for i in range(8):
-            stream.metadata(i, local_port=20000+i, other_port=30000+i)
+            stream.metadata(i, local_port=20000+i, other_port=30000+i, other_ip='11.%d.0.1' % i)
         rows = stream.engine.fast_metadata(0)
         self.assertEqual(len({row['group'] for row in rows}), 8)
         self.assertEqual(len({row['cohort'] for row in rows}), 1)
@@ -203,15 +274,15 @@ class CrossPortTests(unittest.TestCase):
         done = (b'\0'*4, 3, 2, (0, 0), 0)
         original = ct.counter_record
         tick = [0.0]
-        def slow(body):
+        def slow(body, **kwargs):
             tick[0] += .2
-            return original(body)
+            return original(body, **kwargs)
         with patch.object(ct, 'counter_record', slow):
             self.assertEqual(len(harness.snapshot([record, done], clock=lambda: tick[0])), 1)
         tick[0] = 0
-        def excessive(body):
+        def excessive(body, **kwargs):
             tick[0] += .7
-            return original(body)
+            return original(body, **kwargs)
         with patch.object(ct, 'counter_record', excessive), self.assertRaises(ct.SnapshotError) as caught:
             harness.snapshot([record, done], clock=lambda: tick[0])
         self.assertEqual(caught.exception.code, 'decode_timeout')

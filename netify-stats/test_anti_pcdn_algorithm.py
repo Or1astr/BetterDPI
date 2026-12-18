@@ -21,6 +21,69 @@ from anti_pcdn import history
 
 
 class AlgorithmTests(unittest.TestCase):
+    def test_wan_veto_may_arrive_on_a_later_report_and_cannot_cross_birth_or_purge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker(Stream(allow_domains=['voice.example']).engine.settings,
+                            runtime_dir=directory, firewall=FakeFirewall())
+            meta = dict(digest='mirror', other_type='remote', other_ip='11.2.3.4', other_port=4096,
+                        ip_protocol=17, first_seen_at=3333)
+            def submit(kind, **fields):
+                return worker.wan_guard(dict(type=kind, internal=False, interface='wan', flow=fields))
+            self.assertIsNone(submit('flow', **meta))
+            self.assertEqual(submit('flow_stats', digest='mirror', detected_protocol_name='RTP')['veto'],
+                             ((17, '11.2.3.4', 4096), 'protected_transport'))
+            self.assertEqual(submit('flow_stats', digest='mirror', dns_host_name='a.voice.example')['veto'][1],
+                             'allowlisted')
+            self.assertIsNone(submit('flow_stats', digest='mirror', first_seen_at=1111, proxy=True))
+            self.assertIsNotNone(submit('flow_purge', digest='mirror', proxy=True))
+            self.assertIsNone(submit('flow_stats', digest='mirror', proxy=True))
+            self.assertIsNone(submit('flow', **meta))
+            self.assertIsNone(submit('flow_stats', digest='mirror', first_seen_at=4444, proxy=True))
+
+    def test_late_media_alias_or_domain_exemption_withdraws_canonical_lease(self):
+        for extra in ({'detected_protocol_name': 'RTP'}, {'host_server_name': 'a.voice.example'}):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                stream = Stream(allow_domains=['voice.example'])
+                message = stream.metadata()
+                fw = FakeFirewall()
+                worker = Worker(stream.engine.settings, engine=stream.engine, firewall=fw,
+                                runtime_dir=directory, clock=lambda: 1, wall=lambda: BASE+1)
+                worker.connected = worker.cleanup_ready = True
+                worker.applied_generation = 0
+                fw.install(stream.engine.fast_metadata(1)[0], 120, 1)
+                worker.submit(dict(message, flow=dict(message['flow'], digest='alias', **extra)))
+                worker.consume(worker.queue.get_nowait())
+                self.assertFalse(fw.leases)
+                self.assertEqual(len(stream.engine.flows), 1)
+
+    def test_wan_media_label_only_vetoes_matching_peer_transport_and_never_adds_bytes(self):
+        for label in ('RTP', 'netify.SRTP', 'WebRTC', 'WireGuard', 'netify.SOCKS5'):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                scenario = Scenario()
+                scenario.burst()
+                fw = FakeFirewall()
+                worker = Worker(scenario.settings, engine=scenario.stream.engine, firewall=fw,
+                                runtime_dir=directory, clock=lambda: 3, wall=lambda: BASE+3)
+                worker.fast = scenario.observer
+                worker.connected = worker.cleanup_ready = True
+                worker.applied_generation = 0
+                worker.evaluate(3)
+                lease = next(iter(fw.leases.values()))
+                total = worker.engine.counters['accepted_events']
+                data = dict(other_ip=lease['peer'], other_port=lease['dport'], other_type='remote',
+                            ip_protocol=lease['proto'], detected_protocol_name=label,
+                            local_bytes=99*MIB, digest='mirror')
+                worker.submit(dict(type='flow', interface='wan', internal=False, flow=data))
+                worker.consume(worker.queue.get_nowait())
+                self.assertNotIn(lease['id'], fw.leases)
+                self.assertEqual(len(fw.leases), 3)
+                self.assertEqual(worker.engine.counters['accepted_events'], total)
+                scenario.stream.metadata(80, now=4, other_ip=lease['peer'], other_port=lease['dport'], local_port=52001)
+                scenario.stream.metadata(81, now=4, other_ip=lease['peer'], other_port=52002, local_port=52001)
+                a, b = worker.engine.fast_metadata(4)[-2:]
+                self.assertTrue(a['guards'])
+                self.assertFalse(b['guards'])
+
     def test_ambiguous_tuple_at_execution_recheck_cannot_keep_a_proposal(self):
         scenario = Scenario()
         self.assertTrue(scenario.burst())
@@ -95,7 +158,7 @@ class AlgorithmTests(unittest.TestCase):
             number = int(lease['peer'].rsplit('.', 1)[1])-1
             tick[0] = 4
             worker.submit(dict(type='flow_stats', internal=True, interface='br-lan',
-                               flow=dict(digest=str(number), detected_protocol_name='WireGuard')))
+                               flow=dict(digest=str(number), detected_protocol_name='netify.IKEv2')))
             worker.consume(worker.queue.get_nowait())
             self.assertNotIn(lease['id'], firewall.leases)
 
@@ -164,7 +227,9 @@ class AlgorithmTests(unittest.TestCase):
         self.assertIsNotNone(harness.install())
         rules = [line for _args, script in harness.nft.calls if script
                  for line in script.splitlines() if ' drop comment ' in line]
-        self.assertEqual(len(rules), 2)
+        self.assertEqual(len(rules), 1)
+        self.assertIn('meta iifname "br-lan"', rules[0])
+        self.assertNotIn('dropped_download drop', rules[0])
         self.assertTrue(all('meta mark 0 ct mark 0 counter name ' in rule for rule in rules))
 
     def test_global_observation_loss_removes_existing_feature_leases(self):

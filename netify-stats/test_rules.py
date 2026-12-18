@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from build_rules import NEXTDNS_ALLOWLIST, add_nextdns, source_revision
+from build_rules import NEXTDNS_ALLOWLIST, add_nextdns, add_reviewed_endpoints, source_revision
 from netify_classify import APP_NAME_MSGIDS, Classifier
 
 
@@ -12,6 +12,22 @@ RULES = Path(__file__).parent / 'rules/community-rules.json'
 
 
 class RulesTest(unittest.TestCase):
+    def test_observed_icloud_endpoint_is_exact_and_preserves_native_and_vpn(self):
+        host = 'cu-cn-north00002.gala.convection.cn'
+        classifier = Classifier(RULES)
+        self.assertEqual(classifier.classify('Unknown', host.upper()+'.', 'HTTP/S'), 'community:icloud')
+        self.assertEqual(classifier.describe('community:icloud')[0], 'iCloud')
+        item, = classifier.describe_metadata('community:icloud')['classification_evidence']
+        self.assertEqual((item['rule_type'], item['source_id'], item['matched_domain']),
+                         ('exact', 'betterdpi-reviewed', host))
+        self.assertEqual(classifier.classify('netify.other', host), 'netify.other')
+        self.assertEqual(classifier.classify('Unknown', host, 'WireGuard'), 'protocol:vpn')
+        for other in ('convection.cn', 'gala.convection.cn', host.replace('02.', '01.'),
+                      'sub.'+host, host+'.example', 'other.bcebos.com', 'other.tencentcos.cn'):
+            self.assertNotEqual(classifier.classify('Unknown', other), 'community:icloud')
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            add_reviewed_endpoints({'exact': {}, 'suffix': {'convection.cn': ['other']}})
+
     def fixture(self, directory):
         source = Path(directory)
         (source / 'services').mkdir()
