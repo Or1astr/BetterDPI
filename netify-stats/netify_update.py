@@ -8,7 +8,7 @@ from betterdpi_files import runtime_directory, runtime_file, write_snapshot
 
 STATE_DIR = '/var/run/netify-stats-update'
 PACKAGE = 'luci-app-netify-stats'
-REPOSITORY = 'https://github.com/Or1a/BetterDPI'
+REPOSITORY = 'https://github.com/Or1astr/BetterDPI'
 MANIFEST_URL = REPOSITORY + '/releases/latest/download/update.json'
 MAX_MANIFEST = 64 * 1024
 MAX_PACKAGE = 16 * 1024 * 1024

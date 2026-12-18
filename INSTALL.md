@@ -1,6 +1,6 @@
 # 通过 GitHub Release 安装
 
-安装地址必须指向 GitHub Release 中的安装包，不能使用仓库首页 `https://github.com/Or1a/BetterDPI`。
+安装地址必须指向 GitHub Release 中的安装包，不能使用仓库首页 `https://github.com/Or1astr/BetterDPI`。
 
 | OpenWrt | 包格式 | 安装方式 |
 | --- | --- | --- |
@@ -9,14 +9,16 @@
 
 Netify 的 LAN 接口、本地 socket 和 JSON 导出仍需按 [README](README.md#netify-setup-and-first-use) 配置。安装插件不会自动修改 Netify 或代理设置。
 
-## BetterDPI V0.4.3
+## BetterDPI V0.5.0
+
+通用包内含按连接执行的防护。R14.2 逐包模块需在适配的 x86_64 平台单独构建和安装，详见[转发路径与依赖](docs/anti-pcdn-design.md#r14-转发路径与身份确认)。
 
 | OpenWrt | 安装包 |
 | --- | --- |
-| 24.10 | [IPK](https://github.com/Or1a/BetterDPI/releases/download/V0.4.3/BetterDPI-openwrt-24.10-all.ipk) |
-| 25.12 | [APK](https://github.com/Or1a/BetterDPI/releases/download/V0.4.3/BetterDPI-openwrt-25.12-all.apk) |
+| 24.10 | [IPK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-24.10-all.ipk) |
+| 25.12 | [APK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-25.12-all.apk) |
 
-已安装带“应用更新”入口的版本，可在 LuCI 中检查更新并确认安装。手动升级使用对应系列的包和同一发布页的 `SHA256SUMS`。升级时采集会短暂停止，完成后刷新 LuCI。[V0.4.3 发布页](https://github.com/Or1a/BetterDPI/releases/tag/V0.4.3)
+已安装带“应用更新”入口的版本，可在 LuCI 中检查更新并确认安装。手动升级使用对应系列的包和同一发布页的 `SHA256SUMS`。升级时采集会短暂停止，完成后刷新 LuCI。[V0.5.0 发布页](https://github.com/Or1astr/BetterDPI/releases/tag/V0.5.0)
 
 流量趋势默认用两条平滑曲线展示最近 60 分钟的上传和下载。上方时间范围仍控制总量和排行榜。[分钟趋势说明](docs/minute-trend.md)
 
@@ -27,16 +29,16 @@ Anti-PCDN 默认关闭。开启后可在 **状态 → Anti-PCDN** 选择 LAN 接
 发布流程会同时生成带版本号的安装包、内容相同的固定名称附件，以及供页面更新器读取的 `update.json`。安装包、固定附件和更新清单都列入 `SHA256SUMS`。固定名称保留 OpenWrt 系列号，避免 IPK 与 APK 混用：
 
 ```text
-https://github.com/Or1a/BetterDPI/releases/latest/download/BetterDPI-openwrt-24.10-all.ipk
-https://github.com/Or1a/BetterDPI/releases/latest/download/BetterDPI-openwrt-25.12-all.apk
+https://github.com/Or1astr/BetterDPI/releases/latest/download/BetterDPI-openwrt-24.10-all.ipk
+https://github.com/Or1astr/BetterDPI/releases/latest/download/BetterDPI-openwrt-25.12-all.apk
 ```
 
-指定版本安装可使用 [V0.4.3 下载页](https://github.com/Or1a/BetterDPI/releases/tag/V0.4.3)。
+指定版本安装可使用 [V0.5.0 下载页](https://github.com/Or1astr/BetterDPI/releases/tag/V0.5.0)。
 
 OpenWrt 24.10 可以直接运行：
 
 ```sh
-opkg update && opkg install 'https://github.com/Or1a/BetterDPI/releases/latest/download/BetterDPI-openwrt-24.10-all.ipk'
+opkg update && opkg install 'https://github.com/Or1astr/BetterDPI/releases/latest/download/BetterDPI-openwrt-24.10-all.ipk'
 ```
 
 需要核对发布文件校验和时，可采用下面的下载、校验、安装流程；它同时适用于两种包管理器。
@@ -49,7 +51,7 @@ opkg update && opkg install 'https://github.com/Or1a/BetterDPI/releases/latest/d
 (
     set -eu
     betterdpi_package='BetterDPI-openwrt-25.12-all.apk'
-    betterdpi_release='https://github.com/Or1a/BetterDPI/releases/latest/download'
+    betterdpi_release='https://github.com/Or1astr/BetterDPI/releases/latest/download'
     betterdpi_tmp=$(mktemp -d /tmp/betterdpi.XXXXXX)
     trap 'rm -rf "$betterdpi_tmp"' EXIT
     cd "$betterdpi_tmp"
@@ -71,7 +73,7 @@ opkg update && opkg install 'https://github.com/Or1a/BetterDPI/releases/latest/d
 
 ## 已安装旧版的机器如何升级
 
-V0.3.0 及之后带有更新器的版本可在“应用更新”中升级到 V0.4.3。更早的旧版页面没有更新入口，先用上面的下载、校验、安装命令覆盖安装一次。继续安装同一个包 `luci-app-netify-stats` 即可，不需要先卸载，也不需要重启路由器。OpenWrt 24.10 使用 IPK，25.12 使用 APK；这只升级插件，不会升级 OpenWrt 系统本身。
+V0.3.0 及之后带有更新器的版本可在“应用更新”中升级到 V0.5.0。更早的旧版页面没有更新入口，先用上面的下载、校验、安装命令覆盖安装一次。继续安装同一个包 `luci-app-netify-stats` 即可，不需要先卸载，也不需要重启路由器。OpenWrt 24.10 使用 IPK，25.12 使用 APK；这只升级插件，不会升级 OpenWrt 系统本身。
 
 V0.3.1 会把超过 7 天的明细逐步合并为累计统计，保留数字但删除旧域名和小时细节。
 

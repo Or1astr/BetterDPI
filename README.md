@@ -4,18 +4,18 @@ BetterDPI is a LuCI plugin for local traffic analysis on OpenWrt, using Netify t
 
 BetterDPI 是用于 OpenWrt 的本地流量分析 LuCI 插件，通过 Netify 识别设备、应用和网站流量。
 
-## BetterDPI V0.4.3
+## BetterDPI V0.5.0
 
-BetterDPI 可在已确认的直连 WAN 路径上识别跨端口、多对端上传，并按连接执行短期封禁。VPN、代理和放行名单优先通行。自动模式将触发时的上传量、撤回原因和内核首次丢包的时间区间记录在路由器的 `/tmp` 中。[Anti-PCDN 说明](docs/anti-pcdn-design.md)
+新版加入流量对账、隧道双向统计和设备归属，修正迟报、重复计量与时间范围切换。Anti-PCDN 加强了对换对端和间歇上传的复核，VPN、代理及放行名单保持优先通行。[发布说明](RELEASE-NOTES.md)
 
-流量趋势使用平滑曲线。WAN 统计将带有明确 Tailscale 或 ZeroTier 协议标签的流量归为 VPN 隧道，已有小时记录和归档也使用相同口径。[发布说明](RELEASE-NOTES.md)
+下方通用包包含 LuCI、采集器及按连接执行的 Anti-PCDN。R14.2 逐包服务是独立的 x86_64 可选组件，[源码和构建说明](docs/anti-pcdn-design.md#r14-转发路径与身份确认)随本版提供。
 
 | OpenWrt | 安装包 |
 | --- | --- |
-| 24.10 | [IPK](https://github.com/Or1a/BetterDPI/releases/download/V0.4.3/BetterDPI-openwrt-24.10-all.ipk) |
-| 25.12 | [APK](https://github.com/Or1a/BetterDPI/releases/download/V0.4.3/BetterDPI-openwrt-25.12-all.apk) |
+| 24.10 | [IPK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-24.10-all.ipk) |
+| 25.12 | [APK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-25.12-all.apk) |
 
-V0.4.3 adds connection-level drop diagnostics and earlier detection of uploads spread across peers and ports. WAN accounting recognizes Tailscale and ZeroTier in new and retained records. Choose the package for your OpenWrt series. [Installation guide](INSTALL.md)
+V0.5.0 adds traffic reconciliation, tunnel attribution and improvements to upload protection. The universal packages include connection-level enforcement. The R14.2 native forwarding module is an optional separate build. [Installation guide](INSTALL.md)
 
 ## Features
 
@@ -59,7 +59,7 @@ Choose the file for your router. For OpenWrt 24.10 use `BetterDPI-openwrt-24.10-
 (
     set -eu
     betterdpi_package='BetterDPI-openwrt-25.12-all.apk'
-    betterdpi_release='https://github.com/Or1a/BetterDPI/releases/download/V0.4.3'
+    betterdpi_release='https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0'
     betterdpi_tmp=$(mktemp -d /tmp/betterdpi-download.XXXXXX)
     trap 'rm -rf "$betterdpi_tmp"' EXIT
     cd "$betterdpi_tmp"

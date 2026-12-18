@@ -786,8 +786,8 @@ msgstr "已安装版本：%s"
 msgid "Sending update request…"
 msgstr "正在发送更新请求…"
 
-msgid "Checks run only when requested. Updates are downloaded from Or1a/BetterDPI on GitHub."
-msgstr "仅在手动操作时检查更新，更新包来自 GitHub 上的 Or1a/BetterDPI。"
+msgid "Checks run only when requested. Updates are downloaded from Or1astr/BetterDPI on GitHub."
+msgstr "仅在手动操作时检查更新，更新包来自 GitHub 上的 Or1astr/BetterDPI。"
 
 msgid "Updating briefly interrupts collection. Settings and retained statistics are kept; the router is not rebooted."
 msgstr "更新会短暂中断采集，保留设置和现有统计，不会重启路由器。"

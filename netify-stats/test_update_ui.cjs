@@ -39,7 +39,7 @@ function button(ui, name) { return ui.view.updatePanel.querySelector('.ns-update
  assert(!button(checking,'install').disabled);
  assert(text(checking.view.updatePanel).includes('Installed version: 0.3.0'));
  assert(text(checking.view.updatePanel).includes('Release version: 0.3.1'));
- assert.equal(checking.view.updatePanel.querySelector('a').attrs.href,'https://github.com/Or1a/BetterDPI/releases/tag/V0.3.1');
+ assert.equal(checking.view.updatePanel.querySelector('a').attrs.href,'https://github.com/Or1astr/BetterDPI/releases/tag/V0.3.1');
 
  let installs=0;const confirmations=[];
  const canceled=setup(data(available),{install_update:()=>{installs++;}},{locale:'en',confirm:message=>{confirmations.push(message);return false;}});
@@ -72,7 +72,7 @@ function button(ui, name) { return ui.view.updatePanel.querySelector('.ns-update
  ]) {
   let attempted=false;const ui=setup(data({...available,candidate}),{install_update:()=>{attempted=true;}},{locale:'en'});
   assert(button(ui,'install').disabled);await ui.view.requestUpdate(true);assert(!attempted);
-  for(const link of ui.view.updatePanel.querySelectorAll('a')) assert(link.attrs.href.startsWith('https://github.com/Or1a/BetterDPI/releases/tag/V'));
+  for(const link of ui.view.updatePanel.querySelectorAll('a')) assert(link.attrs.href.startsWith('https://github.com/Or1astr/BetterDPI/releases/tag/V'));
  }
  for(const state of ['up_to_date','unsupported','failed','interrupted']) {
   const ui=setup(data({...available,state}),{},{locale:'en'});

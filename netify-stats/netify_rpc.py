@@ -17,7 +17,7 @@ from netify_update import read_status, start_check, start_install
 from netify_wan import query_wan
 from netify_minute import query_series
 
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 
 
 DB_PATH = "/tmp/netify-stats/stats.db"

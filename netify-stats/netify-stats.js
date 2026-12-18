@@ -659,7 +659,7 @@ return view.extend({
 		var canInstall = service && !busy && status.state === 'available' && validOffer && newerUpdate(offered, installed);
 		var checked = Number(status.checked_at || 0), details = [];
 		if (validOffer) details.push(E('p', {}, [_("Release version: %s").format(offered), ' · ',
-			E('a', { 'href': 'https://github.com/Or1a/BetterDPI/releases/tag/' + encodeURIComponent(candidate.tag), 'target': '_blank', 'rel': 'noopener noreferrer' }, _("View release notes"))]));
+			E('a', { 'href': 'https://github.com/Or1astr/BetterDPI/releases/tag/' + encodeURIComponent(candidate.tag), 'target': '_blank', 'rel': 'noopener noreferrer' }, _("View release notes"))]));
 		if (Number.isFinite(checked) && checked > 0) details.push(E('p', {}, _("Last update check: %s").format(displayDate(new Date(checked*1000)))));
 		var explanation = updateErrorLabel(status.error);
 		if (explanation) details.push(E('p', { 'role': 'alert' }, explanation));
@@ -669,7 +669,7 @@ return view.extend({
 			E('div', { 'class': 'ns-section-head' }, E('h3', {}, _("Plugin updates"))),
 			E('p', {}, _("Installed version: %s").format(installed || _("Not available"))),
 			E('p', { 'class': 'ns-update-state', 'role': 'status' }, this.updatePending ? _("Sending update request…") : updateStateLabel(status.state)),
-			E('p', { 'class': 'ns-range' }, _("Checks run only when requested. Updates are downloaded from Or1a/BetterDPI on GitHub.")),
+			E('p', { 'class': 'ns-range' }, _("Checks run only when requested. Updates are downloaded from Or1astr/BetterDPI on GitHub.")),
 			E('p', { 'class': 'ns-range' }, _("Updating briefly interrupts collection. Settings and retained statistics are kept; the router is not rebooted.")),
 			E('div', { 'class': 'ns-update-actions' }, [
 				E('button', { 'type': 'button', 'class': 'btn cbi-button ns-update-check', 'disabled': !service || busy ? '' : null, 'click': L.bind(function() { return this.requestUpdate(false); }, this) }, _("Check for updates")),

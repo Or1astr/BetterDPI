@@ -1,6 +1,6 @@
 # Netify Stats for OpenWrt
 
-本地流量分析 LuCI 页面。当前版本为 [BetterDPI V0.4.3](https://github.com/Or1a/BetterDPI/releases/tag/V0.4.3)。项目源码采用 [GPL-3.0-only](LICENSE)，允许商用，但再分发须遵守 GPL 条款。社区分类规则保留各自许可证和来源信息；v2fly/domain-list-community 与 NextDNS/services 均为 MIT，详见 [规则来源与重建](rules/README.md)。
+本地流量分析 LuCI 页面。当前版本为 [BetterDPI V0.5.0](https://github.com/Or1astr/BetterDPI/releases/tag/V0.5.0)。项目源码采用 [GPL-3.0-only](LICENSE)，允许商用，但再分发须遵守 GPL 条款。社区分类规则保留各自许可证和来源信息；v2fly/domain-list-community 与 NextDNS/services 均为 MIT，详见 [规则来源与重建](rules/README.md)。
 
 ## 数据与统计口径
 
