@@ -17,7 +17,7 @@ enum permission {
 };
 size_t cohort_size(void);
 size_t member_size(void);
-void revoke(struct cohort *group);
+void betterdpi_revoke_group(struct cohort *group);
 /* An unbound connection has no access to a cohort. Keep only a byte count
  * and a bounded summary of its own most recent uninterrupted burst. */
 struct pending_upload {
