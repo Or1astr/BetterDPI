@@ -1,58 +1,81 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-netify-stats
-PKG_VERSION:=0.5.0
+PKG_VERSION:=0.6.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Netify Stats contributors
-PKGARCH:=all
+PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
+
+# Header-only JSON and the small BLAKE2b compatibility implementation.
+# Both downloads are build inputs only. No network access on service startup.
+define Download/betterdpi-json
+  FILE:=betterdpi-json-3.11.3.hpp
+  URL:=https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann
+  URL_FILE:=json.hpp
+  HASH:=9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6
+endef
+$(eval $(call Download,betterdpi-json))
+
+define Download/betterdpi-blake
+  FILE:=betterdpi-blake2-20190724.tar.gz
+  URL:=https://codeload.github.com/BLAKE2/BLAKE2/tar.gz/refs/tags
+  URL_FILE:=20190724
+  HASH:=7f2c72859d462d604ab3c9b568c03e97b50a4052092205ad18733d254070ddc2
+endef
+$(eval $(call Download,betterdpi-blake))
 
 define Package/luci-app-netify-stats
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=Local Netify traffic statistics
-  DEPENDS:=+netifyd +python3 +python3-sqlite3 +python3-urllib +python3-openssl +ca-bundle +luci-base +rpcd
-  PKGARCH:=all
+  TITLE:=BetterDPI traffic analysis and upload protection
+  DEPENDS:=@(x86_64||aarch64) +netifyd +libstdcpp +libpthread +libsqlite3 +zlib +libopenssl +curl +ca-bundle +luci-base +rpcd +ip-full
 endef
 
 define Package/luci-app-netify-stats/description
-  Local, reboot-volatile per-device and per-application traffic statistics.
-  Requires netifyd's local flow socket to be configured separately.
+  A single native service for local traffic accounting and optional upload
+  protection. Inline processing additionally requires NFQUEUE kernel support
+  and libnetfilter_queue.so.1. No Python interpreter is needed on the router.
 endef
 
 define Build/Prepare
-	mkdir -p $(PKG_BUILD_DIR)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/native/.deps/nlohmann $(PKG_BUILD_DIR)/native/.deps/blake
+	$(CP) ./egress_budget.c ./egress_budget.h ./egress_queue.c ./egress_queue.h ./LICENSE $(PKG_BUILD_DIR)/
+	$(CP) ./native/*.cpp ./native/*.hpp ./native/build.mk $(PKG_BUILD_DIR)/native/
+	$(CP) $(DL_DIR)/betterdpi-json-3.11.3.hpp $(PKG_BUILD_DIR)/native/.deps/nlohmann/json.hpp
+	tar -xzf $(DL_DIR)/betterdpi-blake2-20190724.tar.gz --strip-components=2 \
+		-C $(PKG_BUILD_DIR)/native/.deps/blake BLAKE2-20190724/ref/blake2.h \
+		BLAKE2-20190724/ref/blake2-impl.h BLAKE2-20190724/ref/blake2b-ref.c
 endef
 
 define Build/Compile
-	:
+	+$(MAKE) $(PKG_JOBS) -C $(PKG_BUILD_DIR) -f native/build.mk \
+		$(TARGET_CONFIGURE_OPTS) BUILD=out \
+		CPPFLAGS="$(TARGET_CPPFLAGS) -DNDEBUG" CFLAGS="$(TARGET_CFLAGS)" \
+		CXXFLAGS="$(TARGET_CXXFLAGS) -fexceptions" \
+		LDFLAGS="$(TARGET_LDFLAGS) -Wl,--gc-sections,-z,now,-z,relro" all
 endef
 
 define Package/luci-app-netify-stats/install
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/sbin $(1)/usr/lib/netify-stats
-	$(INSTALL_DIR) $(1)/usr/lib/netify-stats/anti_pcdn
-	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
-	$(INSTALL_DIR) $(1)/usr/libexec/rpcd $(1)/usr/share/netify-stats
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d $(1)/usr/libexec/rpcd $(1)/usr/share/netify-stats
 	$(INSTALL_DIR) $(1)/usr/share/licenses/luci-app-netify-stats
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d $(1)/usr/share/luci/menu.d
-	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/status
-	$(INSTALL_BIN) ./netify-stats.init $(1)/etc/init.d/netify-stats
-	$(INSTALL_DATA) ./packaging/netify-stats.keep $(1)/lib/upgrade/keep.d/netify-stats
-	$(INSTALL_BIN) ./netify_collector.py $(1)/usr/sbin/netify-stats-collector
-	$(INSTALL_BIN) ./netify_rpc.py $(1)/usr/libexec/rpcd/netify-stats
-	$(INSTALL_BIN) ./anti_pcdn_rpc.py $(1)/usr/libexec/rpcd/betterdpi-anti-pcdn
-	$(INSTALL_BIN) ./packaging/post-install $(1)/usr/lib/netify-stats/package-post-install
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n $(1)/www/luci-static/resources/view/status
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/out/betterdpid $(1)/usr/sbin/betterdpid
+	$(INSTALL_BIN) ./packaging/native/netify-stats.init $(1)/etc/init.d/netify-stats
+	$(INSTALL_BIN) ./packaging/native/betterdpi-inline.init $(1)/etc/init.d/betterdpi-inline
+	$(INSTALL_BIN) ./packaging/native/rpc-stats $(1)/usr/libexec/rpcd/netify-stats
+	$(INSTALL_BIN) ./packaging/native/rpc-anti $(1)/usr/libexec/rpcd/betterdpi-anti-pcdn
+	$(INSTALL_BIN) ./packaging/native/post-install $(1)/usr/lib/netify-stats/package-post-install
 	$(INSTALL_BIN) ./packaging/pre-deinstall $(1)/usr/lib/netify-stats/package-pre-deinstall
-	$(INSTALL_DATA) ./betterdpi_files.py ./netify_accounting.py ./netify_classify.py ./netify_control.py ./netify_storage.py ./netify_proxy.py ./netify_query.py ./netify_update.py ./netify_wan.py ./netify_features.py ./netify_minute.py $(1)/usr/lib/netify-stats/
-	$(INSTALL_DATA) ./features/anti_pcdn/__init__.py ./features/anti_pcdn/config.py ./features/anti_pcdn/engine.py ./features/anti_pcdn/scoring.py ./features/anti_pcdn/conntrack.py ./features/anti_pcdn/firewall.py ./features/anti_pcdn/runtime.py ./features/anti_pcdn/observation.py ./features/anti_pcdn/fast.py ./features/anti_pcdn/history.py $(1)/usr/lib/netify-stats/anti_pcdn/
-	$(INSTALL_DATA) ./features/anti_pcdn/audit.py ./features/anti_pcdn/wave.py $(1)/usr/lib/netify-stats/anti_pcdn/
+	$(INSTALL_DATA) ./packaging/netify-stats.keep $(1)/lib/upgrade/keep.d/netify-stats
 	$(INSTALL_DATA) ./rules/community-rules.json ./rules/COMMUNITY-LICENSE ./rules/NEXTDNS-LICENSE $(1)/usr/share/netify-stats/
-	$(INSTALL_DATA) ./LICENSE $(1)/usr/share/licenses/luci-app-netify-stats/LICENSE
+	$(INSTALL_DATA) ./LICENSE ./native/licenses/JSON-MIT ./native/licenses/BLAKE2-CC0 ./native/licenses/LLVM $(1)/usr/share/licenses/luci-app-netify-stats/
 	$(INSTALL_DATA) ./acl.json $(1)/usr/share/rpcd/acl.d/luci-app-netify-stats.json
 	$(INSTALL_DATA) ./menu.json $(1)/usr/share/luci/menu.d/luci-app-netify-stats.json
 	$(INSTALL_DATA) ./anti-pcdn-acl.json $(1)/usr/share/rpcd/acl.d/luci-app-betterdpi-anti-pcdn.json

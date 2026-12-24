@@ -4,6 +4,7 @@ Installing a verified rule does not prove packets use the software forward path.
 Unsupported/offloaded/proxied paths veto new actions. Never disable acceleration,
 change fw4 rules, flush conntrack or turn a connection decision into a host ban.
 """
+import errno
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ import socket
 import subprocess
 import time
 
-from . import conntrack, wave
+from . import conntrack, fast, wave
 from .fast import (CONTINUING_PATH, EARLY_GROUP_UPLOAD, EARLY_PATH, FRESH_SAMPLE_SECONDS,
                    HANDOFF_PATH, HANDOFF_UPLOAD, MAX_POLL_GAP,
                    MIN_OTHER_RECEIVERS, OPEN_TOTAL, ROTATED_OPEN, SOCKET_OPEN, SOCKET_UPLOAD,
@@ -36,6 +37,9 @@ SCOPED_FORWARD_PRIORITY = 10
 DROPPED_UPLOAD = "dropped_upload"
 DROPPED_DOWNLOAD = "dropped_download"
 GROWTH_GATE_SECONDS = 5
+# nft JSON rounds the remaining lifetime down to whole seconds. A 1s
+# binding can already read back as zero, which is never a valid lease.
+MIN_READBACK_SECONDS = 2
 HANDOFF_LEASE_SECONDS = 15
 LIVE_LEASE_SECONDS = 24
 
@@ -77,6 +81,58 @@ def packet_growth_limits(row, resolved):
     return (min_up, max_down) if min_up < 2 ** 63 else None
 
 
+def recheck_rotation(row, resolved, previous=None):
+    """A keepalive cannot complete a two-sample upload or an old identity probe."""
+    before, reverse = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
+    up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
+    sent, received = row.get('upload'), row.get('download')
+    last_up, last_down = row.get('latest_upload_bytes'), row.get('latest_download_bytes')
+    samples = row.get('upload_observations')
+    floor = fast.ROTATION_MINIMUM[row['detection_path']]
+    if (any(type(n) is not int or not 0 <= n < 2**63 for n in
+            (before, reverse, up, down, sent, received, last_up, last_down, samples))
+            or samples < 2 or row.get('required_upload_bytes') != floor
+            or not floor <= sent <= before <= up or not last_down <= received <= reverse <= down
+            or not 0 < last_up <= sent):
+        return 'counter_recheck_incomplete'
+    delta_up, delta_down = up - before, down - reverse
+    if (sent < 4 * max(1, received) or sent + delta_up < 4 * (received + delta_down)
+            or last_up < 4 * last_down or delta_down >= MIN_LIVE_GROWTH and delta_up < 4 * delta_down):
+        return 'upload_direction_changed'
+    if last_up < MIN_LIVE_GROWTH and delta_up < max(MIN_LIVE_GROWTH, 4 * delta_down):
+        return 'awaiting_upload_growth'
+    if previous is not None:
+        # A delayed dump may merely catch up with the previous GET. Reused
+        # identity alone never replaces independently measured progress.
+        du, dd = up - previous[0], down - previous[1]
+        if min(du, dd) < 0:
+            return 'counter_recheck_incomplete'
+        if du < 4 * dd:
+            return 'upload_direction_changed'
+        if du < MIN_LIVE_GROWTH:
+            return 'awaiting_upload_growth'
+    return ''
+
+
+def identity_growth_limits(row, resolved):
+    """After recheck_rotation, a sparse upload can earn a short, per-packet gate.
+
+    The older counter increase may predate the usual three-second pair.
+    Only a new strongly asymmetric increment *after* the exact GET can drop.
+    """
+    history = row.get('history_metrics', {})
+    minima = (('networks', fast.MIN_NETWORKS), ('serving_peers', fast.MIN_NETWORKS),
+              ('distributed_upload', fast.MIN_GROUP_UPLOAD), ('active_observations', 3))
+    if (row.get('identity_gate_allowed') is not True or not fast.unclassified_udp(row)
+            or resolved.get('lan_direction') != 'original' or row.get('aggregation') != 'cross_port'
+            or row['upload'] < fast.BALANCED_RATIO * max(1, row['download'])
+            or not isinstance(history, dict)
+            or any(type(history.get(k)) is not int or history[k] < minimum for k, minimum in minima)):
+        return None
+    return fast.strong_growth_limits(row['connection_upload_bytes'], row['connection_download_bytes'],
+                                     resolved['upload_bytes'], resolved['download_bytes'])
+
+
 def burst_limits(row, resolved, normal):
     """Alternative gates for a verified UDP upload that pauses between bursts.
 
@@ -84,13 +140,14 @@ def burst_limits(row, resolved, normal):
     additional upload, both since the last sample and since the final GET.
     """
     path = row.get('detection_path')
-    if (not normal or path not in (HANDOFF_PATH, CONTINUING_PATH)
+    rotation = isinstance(path, str) and path in fast.ROTATION_MINIMUM
+    if (not normal or (not rotation and path not in (HANDOFF_PATH, CONTINUING_PATH))
             or (path == HANDOFF_PATH and not row.get('anchor_lease'))
             or extended_gate(row) or row.get('guards') or row.get('proto') != 17
             or row.get('decision') != 'block' or not row.get('threshold_met')
             or row.get('evidence_source') != 'conntrack_fast'
             or row.get('aggregation') != 'cross_port'
-            or row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS):
+            or (not rotation and row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS)):
         return ()
     up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
     before, reverse = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
@@ -107,13 +164,25 @@ def burst_limits(row, resolved, normal):
     return tuple(limits)
 
 
+def fixed_gate(row):
+    return row.get('detection_path') == EARLY_PATH and row.get('threshold_basis') in (fast.BALANCED, fast.RESUMED)
+
+
+def uses_conditional_budget(lease):
+    """Reserve half of each device's slots for independently earned rules."""
+    return bool(lease.get('handoff_gate') or lease.get('fixed_growth_gate') or lease.get('identity_growth_gate'))
+
+
 def handoff_growth_limits(row, resolved):
     """The first drop needs new directional bytes after this exact identity check."""
     up, down = resolved.get('upload_bytes'), resolved.get('download_bytes')
     before, reverse = row.get('connection_upload_bytes'), row.get('connection_download_bytes')
     if (any(type(v) is not int or not 0 <= v < 2**63 for v in (up, down, before, reverse))
-            or up < before or down < reverse or row.get('aggregation') != 'cross_port'
-            or row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS):
+            or up < before or down < reverse or row.get('aggregation') != 'cross_port'):
+        return None
+    if fixed_gate(row):
+        return fast.balanced_growth_limits(row, resolved)
+    if row.get('metrics', {}).get('supporting_peers', 0) < MIN_OTHER_RECEIVERS:
         return None
     basis = row.get('threshold_basis')
     if row.get('detection_path') == wave.PATH:
@@ -460,8 +529,8 @@ def lease_script(name, interface, identity, identifier, seconds, lan_direction="
     return "\n".join(lines) + "\n"
 
 
-def has_element(document, chain, identifier):
-    """Require the exact CT ID -> owned chain binding and live kernel expiry."""
+def matching_element(document, chain, identifier):
+    """Match an owned binding even during its last fractional second."""
     for obj in objects(document):
         record = obj.get("map", {})
         if record.get("family") != "inet" or record.get("table") != TABLE or record.get("name") != "by_id":
@@ -477,10 +546,16 @@ def has_element(document, chain, identifier):
             if not isinstance(element, dict) or not isinstance(entry[1].get("jump", {}), dict):
                 continue
             if (element.get("val") == identifier and type(element.get("val")) is int
-                    and entry[1].get("jump", {}).get("target") == chain
-                    and type(element.get("expires")) in (int, float) and element["expires"] > 0):
-                return True
-    return False
+                    and entry[1].get("jump", {}).get("target") == chain):
+                return element
+    return None
+
+
+def has_element(document, chain, identifier):
+    """Only a positive remaining lifetime can validate a new installation."""
+    element = matching_element(document, chain, identifier)
+    return (element is not None and type(element.get("expires")) in (int, float)
+            and element["expires"] > 0)
 
 
 class Firewall:
@@ -489,7 +564,10 @@ class Firewall:
                  audit=None, wall=time.time):
         self.runner, self.resolver, self.neighbours, self.modules = runner, resolver, neighbours, modules
         self.nft = nft or shutil.which("nft") or "/usr/sbin/nft"
-        self.ip = ip or shutil.which("ip") or "/sbin/ip"
+        # OpenWrt can keep the BusyBox applet first in PATH even after
+        # ip-full is installed. The applet cannot perform an exact JSON GET.
+        self.ip = (ip or shutil.which('/usr/libexec/ip-full') or shutil.which('ip-full')
+                   or shutil.which('ip') or '/sbin/ip')
         self.resolve_wan = resolve_wan
         self.audit, self.wall = audit, wall
         self.serial = 0
@@ -502,6 +580,7 @@ class Firewall:
         self.error = ""
         self.pending_identity = False
         self.install_outcome = None
+        self.failed_member = None
         self.attempt_chain = None
         self.checked_at = float("-inf")
         self.inspected_at = float('-inf')
@@ -668,7 +747,12 @@ class Firewall:
         if (not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict)
                 or routes[0].get("type", "unicast") != "unicast"):
             raise FirewallError("the candidate has no verified direct WAN route")
-        dev = routes[0].get("dev")
+        route = routes[0]
+        if (route.get('dst', peer) != peer or route.get('from', source) != source
+                or route.get('iif', interface) != interface or route.get('mark', 0) not in (0, '0', '0x0')
+                or any(field in route for field in ('multipath','nexthops','encap'))):
+            raise FirewallError('route does not match the exact unmarked LAN flow')
+        dev = route.get('dev')
         index = self.resolve_wan(dev) if isinstance(dev, str) and dev != interface else None
         if (index is None and self.resolve_wan is physical_wan_ifindex and dev != interface
                 and isinstance(dev, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}', dev)):
@@ -678,6 +762,15 @@ class Firewall:
         if index not in self.wan_scope:
             raise FirewallError("the candidate does not use a verified direct WAN interface")
         return index
+
+    def _defer(self, reason):
+        # These outcomes have their own audit entries and retry counters.
+        # A deliberate wait or a direction veto is not an executor failure.
+        self.pending_identity = True
+        self.install_outcome = reason
+        self.error = '' if reason in ('identity_wait', 'awaiting_upload_growth', 'upload_direction_changed',
+                                      'handoff_expiring', 'handoff_direction_or_evidence_changed') else reason
+        return None
 
     def _stage(self, row, seconds, now):
         """Prepare an exact lease and script, or decline during warmup/veto.
@@ -692,13 +785,18 @@ class Firewall:
         self.checked_upload = None
         growth_limits = None
         early = row.get('detection_path') == EARLY_PATH
+        fixed = fixed_gate(row)
+        resumed = fixed and row.get('threshold_basis') == fast.RESUMED
+        rotation = isinstance(row.get('detection_path'), str) and row['detection_path'] in fast.ROTATION_MINIMUM
         live = extended_gate(row)
         grouped = row.get('detection_path') == wave.PATH
         handoff = early or live or grouped or row.get('detection_path') == HANDOFF_PATH
         started = time.monotonic()
         try:
             self.expire(now, cleanup=False)
-            if row.get("guards"):
+            if row.get("guards") or ((rotation or fixed) and (
+                    row.get('closed') or row.get('evidence_source') != 'conntrack_fast'
+                    or row.get('threshold_met') is not True or row.get('decision') != 'block')):
                 raise FirewallError("protected or incomplete candidate cannot be blocked")
             token = row.get("id")
             if not isinstance(token, str) or not 1 <= len(token) <= 128:
@@ -711,7 +809,8 @@ class Firewall:
                 raise FirewallError("block duration must be 30 to 600 seconds")
             observed = row.get("last_observed")
             if (type(observed) not in (int, float) or not math.isfinite(observed)
-                    or not 0 <= now - observed <= MAX_AGE):
+                    or not 0 <= now - observed <= (FRESH_SAMPLE_SECONDS if rotation or fixed else MAX_AGE)):
+                self.install_outcome = 'candidate_stale'
                 raise FirewallError("candidate observation is stale or missing")
             birth = row.get("birth")
             if type(birth) not in (int, float) or not math.isfinite(birth) or birth <= 0:
@@ -724,19 +823,31 @@ class Firewall:
                     or int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00"):
                 raise FirewallError("invalid LAN interface or device MAC")
             identity = conntrack.flow_tuple(row)
-            if (len(self.leases) + len(self.retired) >= MAX_LEASES
-                    or sum(lease["mac"] == mac for lease in self.leases.values()) >= MAX_DEVICE_LEASES):
+            active = conditional = 0
+            for lease in self.leases.values():
+                if lease['mac'] == mac:
+                    active += 1
+                    conditional += uses_conditional_budget(lease)
+            if len(self.leases) + len(self.retired) >= MAX_LEASES or active >= MAX_DEVICE_LEASES:
                 self.install_outcome = 'kernel_lease_limit'
                 raise FirewallError("active connection lease limit reached")
+            room = conditional < MAX_DEVICE_LEASES // 2
             self.install_outcome = 'platform_check_failed'
             self._prepare(now)
             self.install_outcome = 'neighbour_unverified'
             if self.neighbours(identity[2], interface) != mac:
                 raise FirewallError("current neighbour MAC does not match the scored device")
             self.install_outcome = 'conntrack_unverified'
-            resolved = self.resolver(row)
+            try:
+                resolved = self.resolver(row)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    self.install_outcome = 'connection_ended'
+                raise
             identifier = resolved.get("id")
-            if row.get('evidence_source') == 'conntrack_fast' and identifier != row.get('ct_id'):
+            if row.get('evidence_source') == 'conntrack_fast' and (
+                    type(row.get('ct_id')) is not int or identifier != row.get('ct_id')):
+                self.install_outcome = 'connection_replaced'
                 raise FirewallError('kernel counter identity changed before enforcement')
             lan_direction = resolved.get("lan_direction", "original")
             original = resolved.get("tuple")
@@ -747,7 +858,7 @@ class Firewall:
             self.checked_upload = resolved.get('upload_bytes')
             self.install_outcome = 'direct_wan_unverified'
             wan_index = self._route_wan(identity, interface) if self.wan_scope else None
-            fingerprint = (identifier, original, lan_direction, interface, mac, birth, wan_index)
+            fingerprint = (identifier, original, lan_direction, interface, mac, birth, wan_index, rotation)
             previous = self.probes.get(token)
             prior = row.get("prior_upload_observed")
             sampled_twice = (row.get("evidence_source") == "conntrack_fast"
@@ -755,41 +866,51 @@ class Firewall:
                              and now - observed <= FRESH_SAMPLE_SECONDS)
             if handoff:
                 deadline = observed + HANDOFF_LEASE_SECONDS if early else row.get('handoff_until')
-                self.pending_identity = True
+                if resumed:
+                    deadline = row.get('_resume_until')
+                if type(deadline) in (int, float) and math.isfinite(deadline) and deadline - now < MIN_READBACK_SECONDS:
+                    return self._defer('handoff_expiring')
                 staggered_growth = (row.get('threshold_basis') == STAGGERED
                                     and row.get('latest_upload_bytes', 0) >= STAGGERED_PEER_UPLOAD)
                 if (early and not (sampled_twice or staggered_growth) or row.get('evidence_source') != 'conntrack_fast'
                         or not wan_index or self.audit is None
-                        or self.handoff_supported is False or type(deadline) not in (int, float)
-                        or not math.isfinite(deadline) or deadline - now < 1
+                        or self.handoff_supported is False or (fixed and self.growth_gate_supported is False)
+                        or type(deadline) not in (int, float)
+                        or not math.isfinite(deadline)
+                        or resumed and deadline > observed + fast.RESUME_WATCH_SECONDS
                         or live and deadline > now + LIVE_SECONDS):
-                    self.install_outcome = 'handoff_unavailable'
-                    self.error = self.install_outcome
-                    return None
-                if not grouped and sum(bool(l.get('handoff_gate')) and l['mac'] == mac for l in self.leases.values()) >= MAX_DEVICE_LEASES // 2:
-                    self.install_outcome = 'handoff_capacity'
-                    self.error = self.install_outcome
-                    return None
+                    return self._defer('handoff_unavailable')
+                if not grouped and not room:
+                    return self._defer('handoff_capacity')
                 growth_limits = handoff_growth_limits(row, resolved)
                 if growth_limits is None:
-                    self.install_outcome = 'handoff_direction_or_evidence_changed'
-                    self.error = self.install_outcome
-                    return None
+                    return self._defer('handoff_direction_or_evidence_changed')
                 seconds = min(seconds, LIVE_LEASE_SECONDS if live else HANDOFF_LEASE_SECONDS, int(deadline - now))
                 if grouped:
                     seconds = min(seconds, wave.WINDOW)
-                self.pending_identity = False
+                # Fewer receivers or a resumed transfer must keep passing
+                # the directional check on every packet. No latched verdict.
+                if fixed:
+                    handoff = False
                 sampled_twice = True  # Authorizes only the kernel's conditional uplink test.
+            elif rotation:
+                earlier = previous[3] if previous and previous[0] == fingerprint else None
+                reason = recheck_rotation(row, resolved, earlier)
+                if reason:
+                    if reason != 'awaiting_upload_growth' or row['latest_upload_bytes'] < MIN_LIVE_GROWTH:
+                        self.probes.pop(token, None)
+                    return self._defer(reason)
+                if (not sampled_twice and room and wan_index and self.audit is not None
+                        and self.growth_gate_supported is not False and self.handoff_supported is not False):
+                    growth_limits = identity_growth_limits(row, resolved)
+                    sampled_twice = growth_limits is not None
             elif row.get('evidence_source') == 'conntrack_fast' and row.get('detection_path') == CONTINUING_PATH:
                 reason = recheck_short_upload(row, resolved, sampled_twice)
                 if (reason == 'awaiting_upload_growth' and wan_index and self.audit is not None
                         and self.growth_gate_supported is not False):
                     growth_limits = packet_growth_limits(row, resolved)
                 if reason and growth_limits is None:
-                    self.pending_identity = True
-                    self.install_outcome = reason
-                    self.error = reason
-                    return None
+                    return self._defer(reason)
                 # A flat GET authorizes only a conditional uplink rule. It
                 # cannot drop a packet until the kernel sees the next growth.
                 sampled_twice = True
@@ -797,25 +918,30 @@ class Firewall:
                 if previous is None or previous[0] != fingerprint:
                     if len(self.probes) >= MAX_LEASES:
                         self.probes.pop(next(iter(self.probes)))
-                    self.probes[token] = (fingerprint, now, observed)
+                    totals = (resolved['upload_bytes'], resolved['download_bytes']) if rotation else None
+                    self.probes[token] = (fingerprint, now, observed, totals)
                 if (previous is None or previous[0] != fingerprint
                         or now - previous[1] < 2 or observed <= previous[2]):
-                    self.pending_identity = True
-                    self.install_outcome = 'identity_wait'
-                    self.error = "waiting for a second fresh observation of the same conntrack ID"
-                    return None
+                    return self._defer('identity_wait')
             self.install_outcome = 'conntrack_unverified'
             key = (identifier, original, interface)
             if any(lease["ct_id"] == identifier for lease in self.leases.values()):
                 raise FirewallError("conntrack ID already has a lease under another flow identity")
-            max_age = FRESH_SAMPLE_SECONDS if sampled_twice else MAX_AGE
+            max_age = FRESH_SAMPLE_SECONDS if sampled_twice or rotation else MAX_AGE
             if now + time.monotonic() - started - observed > max_age:
                 self.install_outcome = 'candidate_stale'
                 raise FirewallError("candidate observation became stale during identity checks")
             self.serial += 1
             name = lease_chain(token, identifier, self.serial)
             if growth_limits is not None and not handoff:
-                seconds = GROWTH_GATE_SECONDS
+                # A sparse transfer can pause longer than the opening gate.
+                # All packets must still pass both counter checks until expiry.
+                seconds = min(seconds, HANDOFF_LEASE_SECONDS if rotation else GROWTH_GATE_SECONDS)
+            if resumed:
+                seconds = min(seconds, int(deadline - now - (time.monotonic() - started)))
+                if seconds < MIN_READBACK_SECONDS:
+                    self.install_outcome = 'candidate_stale'
+                    raise FirewallError('resume evidence expires before installation')
             self.attempt_chain = name
             bursts = burst_limits(row, resolved, growth_limits) if wan_index and self.audit is not None else ()
             script = lease_script(name, interface, original, identifier, seconds, lan_direction, wan_index,
@@ -847,11 +973,21 @@ class Firewall:
                      "protocol": row.get("protocol", "")}
             if self.audit is not None:
                 lease.update(submitted_at=self.wall(), drop_zero={}, drop_first=set(), drop_last={}, drop_final=False)
+            if rotation or fixed:
+                # Compiling the packet gate may take the remaining time.
+                lease['_submit_by'] = started + observed + FRESH_SAMPLE_SECONDS - now
+            if resumed:
+                lease['_submit_by'] = min(lease['_submit_by'], started + deadline - now - seconds)
+                lease['_expiry_cap'] = deadline
             if growth_limits is not None:
                 lease['packet_growth'] = dict(min_upload=growth_limits[0], max_download=growth_limits[1],
                                               seconds=seconds)
                 if bursts:
                     lease['packet_growth'].update(burst_limits=bursts, burst_seconds=seconds)
+                if rotation:
+                    lease['identity_growth_gate'] = True
+                if fixed:
+                    lease['fixed_growth_gate'] = True
                 if handoff:
                     lease['handoff_gate'] = True
                     lease['packet_growth']['arm_seconds'] = seconds if live else min(seconds, GROWTH_GATE_SECONDS)
@@ -862,7 +998,10 @@ class Firewall:
             return lease, script
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.error = str(error)[:240]
-            self.checked_at = float("-inf")
+            # An ended connection never invalidates the platform capability
+            # cache. Keep the original TTL and recheck each tuple independently.
+            if self.install_outcome not in ('connection_ended','connection_replaced','candidate_stale'):
+                self.checked_at = float("-inf")
             return None
 
     def _commit(self, plans, started):
@@ -873,9 +1012,16 @@ class Firewall:
             return False
         for lease, _ in plans:
             lease['submitted_at'] = self.wall()
+        if any('_submit_by' in l and time.monotonic() > l['_submit_by'] for l, _ in plans):
+            self.install_outcome = 'candidate_stale'
+            self.error = 'candidate expired before submission'
+            return False
         try:
             self.install_outcome = 'kernel_write_failed'
             self._apply(script)
+            if any('_expiry_cap' in l and time.monotonic() > l['_submit_by'] for l, _ in plans):
+                self.install_outcome = 'candidate_stale'
+                raise FirewallError('resume evidence expired during submission')
             self.install_outcome = 'kernel_verification_failed'
             document = self._json('list', 'map', 'inet', TABLE, 'by_id')
             if not all(has_element(document, l['chain'], l['ct_id']) for l, _ in plans):
@@ -898,13 +1044,16 @@ class Firewall:
         self.error, self.install_outcome = '', 'installed'
         for lease, _ in plans:
             lease['expires'] += math.ceil(time.monotonic() - started)
+            if '_expiry_cap' in lease:
+                lease['expires'] = min(lease['expires'], lease['_expiry_cap'])
             self.leases[lease['id']] = lease
             self.probes.pop(lease['id'], None)
             if self.audit is not None:
                 self.audit('lease_installed', self.wall(), lease, connection_upload_bytes_at_check=lease['checked_upload'],
                            connection_download_bytes_at_check=lease['checked_download'], upload_only=True,
                            lan_direction=lease['lan_direction'], submitted_at=round(lease['submitted_at'], 3),
-                           **({'packet_growth':lease['packet_growth']} if 'packet_growth' in lease else {}))
+                           **{k: lease[k] for k in ('packet_growth', 'identity_growth_gate', 'fixed_growth_gate')
+                              if k in lease})
         return True
 
     def install(self, row, seconds, now):
@@ -918,6 +1067,8 @@ class Firewall:
 
     def install_wave(self, rows, seconds, now, current):
         """Only individual, verified direct-WAN identities enter the batch."""
+        self.failed_member = None
+        self.install_outcome = 'batch_invalidated'
         if not rows or len(rows) > wave.BATCH or not self.audit or not current():
             return []
         self.expire(now, cleanup=False)
@@ -939,6 +1090,7 @@ class Firewall:
                 return []
             plan = self._stage(row, seconds, now)
             if not plan or not plan[1]:
+                self.failed_member = row['id']
                 return []
             plans.append(plan)
         if not current() or now + time.monotonic() - started - min(r['last_observed'] for r in rows) > wave.MAX_SAMPLE_GAP:
@@ -956,7 +1108,7 @@ class Firewall:
             # removal only after proving no live verdict points at this chain.
             try:
                 document = self._json('list', 'map', 'inet', TABLE, 'by_id')
-                if has_element(document, lease['chain'], lease['ct_id']):
+                if matching_element(document, lease['chain'], lease['ct_id']) is not None:
                     return False
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 return False
@@ -976,11 +1128,23 @@ class Firewall:
         try:
             if owned_table(self._json("list", "tables")):
                 document = self._json("list", "map", "inet", TABLE, "by_id")
-                live = has_element(document, lease["chain"], lease["ct_id"])
-                if live:
-                    self._delete_element(lease)
-                if not live or self.audit is not None:
-                    self._retire_lease(lease, reason, detached=live, **fields)
+                # A zero in nft's seconds field can still mean 999 ms of
+                # actual drops. Withdraw by exact identity, even in that case.
+                bound = matching_element(document, lease["chain"], lease["ct_id"]) is not None
+                if bound:
+                    try:
+                        self._delete_element(lease)
+                    except FirewallError as error:
+                        if 'No such file or directory' not in str(error):
+                            raise
+                        # Natural expiry can race the delete. Accept that
+                        # race only after verifying the binding is gone.
+                        current = self._json('list', 'map', 'inet', TABLE, 'by_id')
+                        if matching_element(current, lease["chain"], lease["ct_id"]) is not None:
+                            raise
+                        bound = False
+                if not bound or self.audit is not None:
+                    self._retire_lease(lease, reason, detached=bound, **fields)
             else:
                 self._finish_lease(lease, 'kernel_table_missing')
             self.leases.pop(token, None)

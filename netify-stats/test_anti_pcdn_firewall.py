@@ -251,6 +251,49 @@ class FirewallTests(unittest.TestCase):
         self.firewall.ip = "ip"
         self.firewall.modules = lambda: "nft_tproxy 0 0\nnf_tproxy_ipv4 0 0\n"
 
+    def test_openwrt_prefers_ip_full_even_when_path_points_to_busybox(self):
+        full = '/usr/libexec/ip-full'
+        def which(name):
+            return {full: full, 'ip': '/sbin/ip'}.get(name)
+        with mock.patch('anti_pcdn.firewall.shutil.which', side_effect=which):
+            fw = Firewall(runner=self.nft, nft='nft', resolve_wan=lambda dev:7 if dev=='wan' else None)
+            self.assertEqual(fw.ip, full)
+            self.assertEqual(Firewall(ip='/custom/ip').ip, '/custom/ip')
+        fw.wan_scope = (7,)
+        response = [{'dst':ROW['peer'],'from':ROW['ip'],'iif':'br-lan','dev':'wan','flags':[],'cache':[]}]
+        fw.runner = mock.Mock(return_value=json.dumps(response))
+        self.assertEqual(fw._route_wan(ct.flow_tuple(ROW),'br-lan'),7)
+        fw.runner.assert_called_once_with([full,'-j','-4','route','get',ROW['peer'],'from',ROW['ip'],
+                                           'iif','br-lan','mark','0','ipproto','tcp',
+                                           'sport',str(ROW['sport']),'dport',str(ROW['dport'])])
+        v6=dict(ROW,ip='2001:db8::1',peer='2606:4700::1111',proto=17)
+        fw.runner.return_value=json.dumps([dict(response[0],dst=v6['peer'],**{'from':v6['ip']})])
+        self.assertEqual(fw._route_wan(ct.flow_tuple(v6),'br-lan'),7)
+        self.assertEqual(fw.runner.call_args.args[0][1:3],['-j','-6'])
+        self.assertEqual(fw.runner.call_args.args[0][-5:], ['udp','sport','12345','dport','443'])
+
+    def test_route_mismatch_or_unsupported_json_never_uses_weaker_lookup(self):
+        self.enable_scoped_forwarding()
+        for raw in ('BusyBox: unrecognized option -j', '[]', '[null]', '[{"dev":"wan"},{"dev":"wan"}]',
+                    '[{"dev":"wan","nexthops":[{"dev":"tun"}]}]', '[{"dev":"wan","iif":"different"}]',
+                    '[{"dev":"wan","dst":"192.0.2.8"}]', '[{"dev":"wan","from":"192.0.2.8"}]',
+                    '[{"dev":"wan","type":"local"}]', '[{"dev":"wan","mark":1}]'):
+            with self.subTest(raw=raw):
+                self.firewall.wan_scope=(7,)
+                self.firewall.runner=mock.Mock(return_value=raw)
+                with self.assertRaises((FirewallError,ValueError)):
+                    self.firewall._route_wan(ct.flow_tuple(ROW),'br-lan')
+                self.firewall.runner.assert_called_once()
+
+    def test_expired_conntrack_does_not_repeat_an_unrelated_ruleset_probe(self):
+        self.firewall.resolver=mock.Mock(side_effect=FileNotFoundError(2,'ended'))
+        for i in range(3):
+            self.assertIsNone(self.firewall.install(dict(ROW,id=str(i)),30,100+i))
+            self.assertEqual(self.firewall.install_outcome,'connection_ended')
+        self.assertEqual(self.firewall.resolver.call_count,3)
+        self.assertEqual(sum('ruleset' in args for args,_ in self.nft.calls),1)
+        self.assertEqual(self.nft.elements,{})
+
     def test_proxy_coexistence_uses_only_the_verified_wan_route(self):
         self.enable_scoped_forwarding()
         self.assertEqual(self.firewall.inspect(100)["scope"], "direct_wan")
@@ -378,6 +421,36 @@ class FirewallTests(unittest.TestCase):
         self.assertTrue(has_element(fixture, lease["chain"], lease["ct_id"]))
         fixture["nftables"][0]["map"]["elem"][0][0]["elem"]["expires"] = 0
         self.assertFalse(has_element(fixture, lease["chain"], lease["ct_id"]))
+
+    def test_release_during_last_partial_second_still_removes_owned_binding(self):
+        lease = self.install()
+        self.assertTrue(self.nft.elements)
+        fixture = self.firewall._json('list', 'map', 'inet', TABLE, 'by_id')
+        fixture['nftables'][0]['map']['elem'][0][0]['elem']['expires'] = 0
+        original = self.firewall._json
+        self.firewall._json = lambda *args: fixture if 'map' in args else original(*args)
+        self.assertFalse(has_element(fixture, lease['chain'], lease['ct_id']))
+        self.assertTrue(self.firewall.release(lease['id'], 131.7, 'protection_updated'))
+        self.assertNotIn(lease['ct_id'], self.nft.elements)
+
+    def test_release_race_requires_exact_binding_to_be_absent(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                self.setUp()
+                lease = self.install()
+                def race(_):
+                    if expired:
+                        self.nft.elements.clear()
+                    raise FirewallError('No such file or directory')
+                self.firewall._delete_element = race
+                self.assertEqual(self.firewall.release(lease['id'], 131.7), expired)
+                self.assertEqual(lease['id'] in self.firewall.leases, not expired)
+
+    def test_shutdown_of_old_lease_cannot_delete_replacement_target(self):
+        lease = self.install()
+        self.nft.elements[lease['ct_id']] = 'replacement'
+        self.assertTrue(self.firewall.release(lease['id'], 131.7))
+        self.assertEqual(self.nft.elements[lease['ct_id']], 'replacement')
 
     def test_release_and_clear_only_owned_objects(self):
         lease = self.install()
@@ -510,6 +583,20 @@ class FirewallTests(unittest.TestCase):
                     self.assertEqual(limit['seconds'],6 if case=='short_ttl' else 24)
                     self.assertGreaterEqual(limit['min_upload'],551+LIVE_UPLOAD)
                     self.assertTrue(self.firewall.audit.call_args.kwargs['upload_only'])
+
+    def test_whole_second_readback_must_remain_positive_without_extending_a_handoff(self):
+        row, exact = self.growth_candidate()
+        row.update(detection_path='confirmed_group_handoff', threshold_basis='window_growth',
+                   anchor_lease='previous', handoff_until=101.99, upload=32768, download=256,
+                   threshold_met=True, decision='block', proto=17, dport=44019)
+        exact['tuple'] = ct.flow_tuple(row)
+        self.assertIsNone(self.firewall.install(row, 120, 100))
+        self.assertFalse(self.nft.elements)
+        self.assertEqual(self.firewall.install_outcome, 'handoff_expiring')
+        self.assertFalse(self.firewall.error)
+        row['handoff_until'] = 102.5
+        lease = self.firewall.install(row, 120, 100)
+        self.assertEqual(lease['packet_growth']['seconds'], 2)
 
     def test_paused_handoff_uses_strong_asymmetric_growth_for_late_activation(self):
         from anti_pcdn.firewall import burst_limits

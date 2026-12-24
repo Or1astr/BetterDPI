@@ -1,9 +1,9 @@
 """Aggregate compact SQLite dimensions before classifying application groups."""
-from copy import copy
 from heapq import nsmallest
 
-from netify_classify import APP_NAME_MSGIDS, PROTOCOL_LOOKUP
+from netify_classify import APP_NAME_MSGIDS, PROTOCOL_LOOKUP, REPORT_IDS
 from netify_storage import protocol_path
+from netify_report import HISTORY, LIVE
 
 
 # Search the small set of names translated by the built-in UI without loading
@@ -17,6 +17,10 @@ SEARCH_APP_ALIASES = {
     for tag, english in APP_NAME_MSGIDS.items()
 }
 
+SEARCH_APP_ALIASES['wechat'] += ('腾讯', '騰訊', '微信')
+SEARCH_APP_ALIASES.update({'icloud': ('苹果云', '蘋果雲'), 'qcloud': ('腾讯云', '騰訊雲'),
+                           'aliyun': ('阿里云', '阿里雲'), 'bytedance': ('字节跳动', '字節跳動')})
+
 
 def _add(target, upload, download, flows):
     target['upload'] += upload
@@ -29,7 +33,9 @@ def _counts(**labels):
 
 
 def _add_path(item, link, upload, download, flows):
-    if link and upload+download:
+    # A single NAT leg may carry the connection count but no selected
+    # bytes. Dropping it here makes totals depend on the grouping boundary.
+    if link and (upload or download or flows):
         paths = item.setdefault('tunnel_paths', {})
         if link not in paths:
             paths[link] = _counts()
@@ -45,18 +51,32 @@ def _add_device(devices, mac, ip, upload, download, flows, link=None):
     _add_path(item, link, upload, download, flows)
 
 
-def _detail_rows(db, table, columns, where, args, native_column, keys):
-    """Bound SQL parameters and retain nullable labels in legacy databases."""
-    keys = list(keys)
-    for offset in range(0, len(keys), 256):
-        batch = keys[offset:offset + 256]
-        values = [value for value in batch if value is not None]
-        clauses = [native_column + ' IN (%s)' % ','.join('?' for _ in values)] if values else []
-        if None in batch:
-            clauses.append(native_column + ' IS NULL')
-        sql = ('SELECT %s,SUM(upload),SUM(download),SUM(flows) FROM %s '
-               'WHERE %s AND (%s) GROUP BY %s') % (columns, table, where, ' OR '.join(clauses), columns)
-        yield from db.execute(sql, args + values)
+class _TopHosts:
+    """Host-ordered input lets each expanded app keep five winners and one running sum."""
+    def __init__(self):
+        self.current = None
+        self.best = []
+
+    def add(self, name, upload, download, flows):
+        if not self.current or name != self.current['name']:
+            self.finish()
+            self.current = _counts(name=name)
+        _add(self.current, upload, download, flows)
+
+    @staticmethod
+    def order(item):
+        return -item['upload']-item['download'], item['name']
+
+    def finish(self):
+        item, self.current = self.current, None
+        if item and (len(self.best) < 5 or self.order(item) < self.order(self.best[-1])):
+            self.best.append(item)
+            self.best.sort(key=self.order)
+            del self.best[5:]
+
+    def rows(self):
+        self.finish()
+        return self.best
 
 
 def empty_classification_coverage():
@@ -72,21 +92,23 @@ def normalize_filters(identification='', search='', application=''):
 
 def aggregate(db, start, device, now, classifier, names, latest_ips,
               app_page, device_page, sort_key, direction, expanded, end=None,
-              identification='', search='', application='', *, hourly_timeline=True):
+              identification='', search='', application='', *, hourly_timeline=True, history=None):
     identification, search, application = normalize_filters(identification, search, application)
     filtered = bool(identification or search or application)
+    if device or expanded or filtered or not hourly_timeline or end is None or end-start != HISTORY:
+        history = None
     try:
         return _aggregate(db, start, device, now, classifier, names, latest_ips,
                           app_page, device_page, sort_key, direction, expanded, end,
-                          identification, search, application, filtered, hourly_timeline)
+                          identification, search, application, filtered, hourly_timeline, history)
     finally:
-        if filtered:
+        if filtered or expanded:
             db.execute('DROP TABLE IF EXISTS temp.netify_selected_groups')
 
 
 def _aggregate(db, start, device, now, classifier, names, latest_ips,
                app_page, device_page, sort_key, direction, expanded, end,
-               identification, search, application, filtered, hourly_timeline):
+               identification, search, application, filtered, hourly_timeline, history):
     normalized = bool(db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hourly_data'").fetchone())
     host_ids = normalized and any(row[1] == 'host_id' for row in
@@ -125,28 +147,19 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
     total = _counts()
     hour_totals = {}
     archived_total = _counts()
-    archive_devices = {}
     has_archive = normalized and bool(db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='traffic_archive'").fetchone())
     include_archive = has_archive and start == 0 and end is None
 
-    requested = set(expanded)
-    detail_hosts, detail_members = {}, {}
+    requested = tuple(dict.fromkeys(REPORT_IDS.get(key, key) for key in expanded))
+    slots = {app: i for i, app in enumerate(requested)}
+    application = REPORT_IDS.get(application, application)
+    detail_hosts = {app: _TopHosts() for app in requested}
+    detail_devices = {app: {} for app in requested}
     coverage = empty_classification_coverage()
-    selector = classifier
-    if search:
-        # Selection must not leak evidence from rejected hosts into a visible
-        # application. Share the immutable rules and domain lookup cache, but
-        # record visible evidence only in the original classifier. A matching
-        # group is classified again from that cache, never per hourly record.
-        selector = copy(classifier)
-        selector.app_sources, selector.app_evidence = {}, {}
-        selector.evidence_truncated, selector._fallbacks = set(), {}
-        selector._last_unresolved, selector._last_raw_host = (None, None), None
     search_key, label_matches = search.casefold(), {}
     pending_keys = []
-    matched_groups = rejected_groups = 0
-    if filtered:
+    if filtered or requested:
         # A local scratch index avoids retaining a large Python membership set
         # or constructing an IN clause beyond SQLite's parameter limit. New
         # compact data uses only integer keys. Legacy nullable dimensions need
@@ -157,12 +170,19 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
         key_types = ('INTEGER', 'INTEGER', 'INTEGER') if host_ids else (
             ('INTEGER', 'INTEGER', 'TEXT') if normalized else ('TEXT', 'TEXT', 'TEXT'))
         db.execute(('CREATE TEMP TABLE netify_selected_groups ('
-                    'native_key %s,protocol_key %s,host_key %s,'
+                    'native_key %s,protocol_key %s,host_key %s,slot INTEGER,'
                     'PRIMARY KEY(native_key,protocol_key,host_key))' % key_types)
                    + (' WITHOUT ROWID' if host_ids else ''))
 
+    def add_app(app, link, upload, download, flows):
+        if app not in apps:
+            apps[app] = _counts(id=app, identification_level=classifier.identification_level(app))
+        item = apps[app]
+        _add(item, upload, download, flows)
+        _add_path(item, link, upload, download, flows)
+
     def matches(app, host):
-        if identification and selector.identification_level(app) != identification:
+        if identification and classifier.identification_level(app) != identification:
             return False
         if application and app != application:
             return False
@@ -177,134 +197,129 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
             return False
         if app in label_matches:
             return label_matches[app]
-        aliases = SEARCH_APP_ALIASES.get(app.removeprefix('community:'), ()) if app.startswith('community:') else ()
-        matched = (search_key in selector.describe(app)[0].casefold()
+        aliases = SEARCH_APP_ALIASES.get(app.partition(':')[2], ()) if app.startswith(
+            ('community:', 'organization:', 'infrastructure:')) else ()
+        matched = (search_key in classifier.describe(app)[0].casefold()
                    or any(search_key in alias for alias in aliases))
         if len(label_matches) < 1024:
             label_matches[app] = matched
         return matched
-    if host_ids:
-        # Aggregate integer dimensions first, then look up only the hostnames
-        # represented in this result. Never load the full host dictionary into
-        # Python or rejoin a long domain string for every retained hourly row.
-        app_sql = '''SELECT grouped.app_id,grouped.protocol_id,grouped.host_id,hosts.value,
-            grouped.upload,grouped.download,grouped.flows FROM (
-                SELECT app_id,protocol_id,host_id,SUM(upload) upload,SUM(download) download,SUM(flows) flows
-                FROM hourly_data WHERE %s GROUP BY app_id,host_id,protocol_id
-            ) grouped JOIN traffic_hosts hosts ON hosts.id=grouped.host_id''' % where
-    else:
-        app_sql = 'SELECT %s,%s,host,host,%s FROM %s WHERE %s GROUP BY %s,host,%s' % (
-            native_column, protocol_column, sums, table, where, native_column, protocol_column)
-    for native_key, protocol_key, host_key, host, upload, download, flows in db.execute(app_sql, args):
-        native = native_labels[native_key] if normalized else native_key
-        protocol = protocol_labels[protocol_key] if normalized else protocol_key
-        app = selector.classify(native, host, protocol)
-        if filtered:
-            if not matches(app, host):
+    def scan(where, args):
+        matched_groups = rejected_groups = 0
+        # Resolve names only after grouping compact keys. Expanded reports
+        # need contiguous host contributions across native labels and protocols.
+        label = '(SELECT value FROM traffic_hosts WHERE id=host_id)' if host_ids else 'host'
+        dimensions = f'{native_column},{protocol_column},{host_column}'
+        by_host = f'{host_column},{native_column},{protocol_column}'
+        groups = by_host if requested else f'{native_column},{host_column},{protocol_column}'
+        app_sql = (f'SELECT {dimensions},{label},{sums} FROM {table} WHERE {where} '
+                   f'GROUP BY {groups}' + (f' ORDER BY {by_host}' if requested else ''))
+        for native_key, protocol_key, host_key, host, upload, download, flows in db.execute(app_sql, args):
+            native = native_labels[native_key] if normalized else native_key
+            protocol = protocol_labels[protocol_key] if normalized else protocol_key
+            app = classifier.classify(native, host, protocol, matches if filtered else None)
+            if app is None:
                 rejected_groups += 1
                 continue
             matched_groups += 1
-            pending_keys.append((native_key, protocol_key, host_key))
-            if len(pending_keys) == 256:
-                db.executemany('INSERT INTO temp.netify_selected_groups VALUES (?,?,?)', pending_keys)
-                pending_keys.clear()
-            if search:
-                classifier.classify(native, host, protocol)
-        if app not in apps:
-            apps[app] = _counts(id=app, identification_level=classifier.identification_level(app))
-        _add(apps[app], upload, download, flows)
-        _add_path(apps[app], paths.get(protocol_key), upload, download, flows)
-        if app in requested:
-            detail_members[(native_key, protocol_key, host_key)] = app
-            if host and host.lower() != 'unknown':
-                hosts = detail_hosts.setdefault(app, {})
-                if host not in hosts:
-                    hosts[host] = _counts(name=host)
-                _add(hosts[host], upload, download, flows)
+            add_app(app, paths.get(protocol_key), upload, download, flows)
+            if filtered or app in slots:
+                pending_keys.append((native_key, protocol_key, host_key, slots.get(app)))
+                if len(pending_keys) == 256:
+                    db.executemany('INSERT INTO temp.netify_selected_groups VALUES (?,?,?,?)', pending_keys)
+                    pending_keys.clear()
+            if app in detail_hosts and host and host.lower() != 'unknown':
+                detail_hosts[app].add(host, upload, download, flows)
 
-    if filtered:
+        # Join the same selection index for filters and drill-downs. A left
+        # join keeps unexpanded traffic in the totals on an unfiltered page.
         if pending_keys:
-            db.executemany('INSERT INTO temp.netify_selected_groups VALUES (?,?,?)', pending_keys)
-        if not matched_groups:
+            db.executemany('INSERT INTO temp.netify_selected_groups VALUES (?,?,?,?)', pending_keys)
+        join = ''
+        slot = 'NULL'
+        if filtered and not matched_groups:
             where += ' AND 0'
-        elif not rejected_groups:
-            # Every group in the already time/device-limited query matched.
-            # Rechecking membership per retained record adds no information.
-            pass
-        else:
-            where += (' AND EXISTS (SELECT 1 FROM temp.netify_selected_groups selected WHERE '
-                      'selected.native_key IS %s.%s AND selected.protocol_key IS %s.%s '
-                      'AND selected.host_key IS %s.%s)') % (
-                          table, native_column, table, protocol_column, table, host_column)
+        elif requested or rejected_groups:
+            kind = 'JOIN' if filtered else 'LEFT JOIN'
+            join = (f' {kind} temp.netify_selected_groups ON native_key IS {native_column}'
+                    f' AND protocol_key IS {protocol_column} AND host_key IS {host_column}')
+            slot = 'slot'
 
-    # One grouping supplies device totals and the timeline. The time-leading
-    # primary key serves whole-network reads; schema 3's device-leading index
-    # lets SQLite restrict a single-device read before aggregating its hours.
-    select_devices = group_devices = device_columns
-    if paths:
-        # Apply the same filters to the subset. Only labelled protocol IDs
-        # split a device/hour, so there is no second pass over hourly_data.
-        ids = ','.join(str(int(k)) for k in paths)
-        select_devices += ',CASE WHEN protocol_id IN ('+ids+') THEN protocol_id END AS path_id'
-        group_devices += ',path_id'
-    for row in db.execute('SELECT bucket,%s,%s FROM %s WHERE %s GROUP BY bucket,%s' %
-                          (select_devices, sums, table, where, group_devices), args):
-        link = None
-        if normalized:
-            if paths:
-                bucket, key, path_id, upload, download, flows = row
-                link = paths.get(path_id)
-            else:
-                bucket, key, upload, download, flows = row
-            mac, ip = device_labels[key]
+        # One pass supplies the device list, timeline and expanded device totals.
+        # Split on tunnel labels only for protocols which have a known path.
+        path = 'NULL'
+        if paths:
+            ids = ','.join(str(int(k)) for k in paths)
+            path = f'CASE WHEN protocol_id IN ({ids}) THEN protocol_id END'
+        # Keep the unfiltered dashboard on the bucket/device index prefix.
+        columns = 'device_id,NULL' if normalized else device_columns
+        groups = device_columns + (',path_id' if paths else '') + (',slot' if requested and join else '')
+        sql = (f'SELECT bucket,{columns},{path} AS path_id,{slot},{sums} FROM {table}{join} '
+               f'WHERE {where} GROUP BY bucket,{groups}')
+        for bucket, key, ip, path_id, index, upload, download, flows in db.execute(sql, args):
+            mac, ip = device_labels[key] if normalized else (key, ip)
+            link = paths.get(path_id)
+            if index is not None:
+                _add_device(detail_devices[requested[index]], mac, ip, upload, download, flows, link)
+            _add_device(devices, mac, ip, upload, download, flows, link)
+            _add_path(route_totals, link, upload, download, flows)
+            _add(total, upload, download, flows)
+            if hourly_timeline:
+                hour = hour_totals.setdefault(bucket, [0, 0])
+                hour[0] += upload
+                hour[1] += download
+
+    if history is not None:
+        previous = history.read(classifier)
+        if previous is None:
+            scan(where, [start, end-LIVE-1])
+            history.save(classifier, (apps, devices, total, hour_totals, route_totals))
         else:
-            bucket, mac, ip, upload, download, flows = row
-        _add_device(devices, mac, ip, upload, download, flows, link)
-        _add_path(route_totals, link, upload, download, flows)
-        _add(total, upload, download, flows)
-        if hourly_timeline:
-            hour = hour_totals.setdefault(bucket, [0, 0])
-            hour[0] += upload
-            hour[1] += download
+            apps, devices, total, hour_totals, route_totals = previous
+        args[0] = end-LIVE
+    scan(where, args)
 
     if include_archive:
         archive_where, archive_args = '', []
         if device:
             archive_where = ' WHERE device_id IN (SELECT id FROM traffic_devices WHERE mac=? OR ip=?)'
             archive_args = [device, device]
-        for key, app, protocol_key, upload, download, flows in db.execute(
+        for key, frozen, protocol_key, upload, download, flows in db.execute(
                 'SELECT device_id,application,protocol_id,SUM(upload),SUM(download),SUM(flows) '
                 'FROM traffic_archive'+archive_where+' GROUP BY device_id,application,protocol_id', archive_args):
             archived_protocol = protocol_labels[protocol_key]
-            archived_vpn = PROTOCOL_LOOKUP.get(archived_protocol.strip().casefold()) == 'vpn'
-            if archived_vpn:
-                app = 'protocol:vpn'
+            category = PROTOCOL_LOOKUP.get(archived_protocol.strip().casefold())
+            # Only reclassify an unknown archive row when an observed protocol
+            # survives. Never reconstruct discarded hostnames or duplicate data.
+            from_protocol = category == 'vpn' or (frozen == 'Unknown' and bool(category))
+            app = 'protocol:' + category if from_protocol else REPORT_IDS.get(frozen, frozen)
             # These are frozen classification IDs, not raw native app names.
             # Domain samples were removed, so only the retained labels match.
             if filtered and not matches(app, ''):
                 continue
-            if archived_vpn:
+            if from_protocol:
                 classifier.classify('Unknown', None, archived_protocol)
-            if app not in apps:
-                apps[app] = _counts(id=app, identification_level=classifier.identification_level(app))
-            _add(apps[app], upload, download, flows)
+            elif frozen != app:
+                classifier.report_id(frozen)
             link = paths.get(protocol_key)
-            _add_path(apps[app], link, upload, download, flows)
+            add_app(app, link, upload, download, flows)
             _add_path(route_totals, link, upload, download, flows)
             apps[app]['has_archived_data'] = True
             mac, ip = device_labels[key]
             _add_device(devices, mac, ip, upload, download, flows, link)
             _add(total, upload, download, flows)
             _add(archived_total, upload, download, flows)
-            if app in requested:
-                members = archive_devices.setdefault(app, {})
-                _add_device(members, mac, ip, upload, download, flows, link)
+            if app in detail_devices:
+                _add_device(detail_devices[app], mac, ip, upload, download, flows, link)
 
     # Reuse completed application aggregates before pagination, rather than
     # incrementing coverage again for every host/protocol row. This is tiny for
     # the common case of many IPs collapsing to a few protocol-only groups.
     for app in apps.values():
         _add(coverage[app['identification_level']], app['upload'], app['download'], app['flows'])
+
+    def order_total(item, identity):
+        return -item['upload']-item['download'], item[identity]
 
     def order(item, identity):
         metric = item['upload']+item['download'] if sort_key == 'total' else item[sort_key]
@@ -316,40 +331,25 @@ def _aggregate(db, start, device, now, classifier, names, latest_ips,
     device_rows = nsmallest(device_page*10, devices.values(), key=lambda x: order(x,'mac'))[(device_page-1)*10:]
 
     def label_device(item):
-        item['ip'] = latest_ips.get(item['mac'], item['ip'])
-        item['name'] = names.get(item['mac'], names.get(item['ip'], item['ip'] or item['mac']))
+        # Keep the matched address in IP-scoped results even after DHCP
+        # reassigns it. Never borrow the new owner's name for an old lease.
+        mac, ip = item['mac'], item['ip']
+        current = latest_ips.get(mac) or ip
+        if not device or device == mac:
+            item['ip'] = current
+        fallback = names.get(current, current or mac) if item['ip'] == current else ip
+        item['name'] = names.get(mac, fallback)
 
     for item in device_rows:
         label_device(item)
     for item in app_rows:
         item['name'], item['source'] = classifier.describe(item['id'])
         item.update(classifier.describe_metadata(item['id']))
-        item['hosts'], item['devices'] = [], []
-
-    # Application/site totals were already grouped across hours above. Expanded
-    # rows need only their per-device grouping; classification is reused from
-    # the selected native/protocol/host combinations instead of rerun for every
-    # record. The protocol dimension matters when domain/app evidence is absent.
-    selected = {row['id']:row for row in app_rows if row['id'] in expanded}
-    if selected:
-        app_devices = {key:archive_devices.get(key, {}) for key in selected}
-        native_keys = {key[0] for key, app in detail_members.items() if app in selected}
-        detail_columns = device_columns+','+native_column+','+protocol_column+','+host_column
-        for row in _detail_rows(db, table, detail_columns, where, args, native_column, native_keys):
-            if normalized:
-                key, native_key, protocol_key, host_key, upload, download, flows = row
-                mac, ip = device_labels[key]
-            else:
-                mac, ip, native_key, protocol_key, host_key, upload, download, flows = row
-            app = detail_members.get((native_key, protocol_key, host_key))
-            if app not in selected:
-                continue
-            _add_device(app_devices[app], mac, ip, upload, download, flows, paths.get(protocol_key))
-        for app, row in selected.items():
-            row['hosts'] = nsmallest(5, detail_hosts.get(app, {}).values(), key=lambda x:(-x['upload']-x['download'],x['name']))
-            row['devices'] = sorted(app_devices[app].values(), key=lambda x:(-x['upload']-x['download'],x['mac']))
-            for item in row['devices']:
-                label_device(item)
+        app = item['id']
+        item['hosts'] = detail_hosts[app].rows() if app in detail_hosts else []
+        item['devices'] = sorted(detail_devices.get(app, {}).values(), key=lambda x: order_total(x, 'mac'))
+        for member in item['devices']:
+            label_device(member)
 
     current_hour = now//3600*3600
     first = min(hour_totals, default=current_hour)

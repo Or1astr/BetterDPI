@@ -15,7 +15,7 @@ import re
 import time
 
 from .config import domain_matches, normalize_domain, validate
-from .scoring import KIB, MIB, REVOKING_GUARDS, score
+from .scoring import KIB, MIB, REVOKING_GUARDS, decision, score
 from .history import peer_key
 
 WINDOW = 300
@@ -64,6 +64,11 @@ def _protocol_key(value):
     return re.sub(r'[^a-z0-9]', '', value.casefold())
 
 
+def domain_allowed(raw, settings):
+    return any(domain_matches(raw.get(name), settings['allow_domains'])
+               for name in ('host_server_name', 'dns_host_name'))
+
+
 def transport_guard(raw):
     if raw.get('proxy') is True or raw.get('attribution') in ('proxy', 'tunnel', 'redirect'):
         return 'unsupported_proxy'
@@ -79,6 +84,11 @@ def transport_guard(raw):
         if label in _PROXY:
             return 'unsupported_proxy'
     return None
+
+
+def row_identity(row):
+    return (row.get('interface'), row.get('mac'), row.get('ip'), row.get('peer'),
+            row.get('sport'), row.get('dport'), row.get('proto'))
 
 
 def remote_endpoint(raw):
@@ -124,6 +134,14 @@ class _Flow:
     recovered: bool = False
     application: str = ''
 
+    def identity(self):
+        return dict(id=_identifier((self.key, self.birth)), interface=self.key[0],
+                    mac=self.mac, ip=self.ip, peer=self.peer, sport=self.sport,
+                    dport=self.dport, proto=self.proto)
+
+    def scope(self):
+        return _identifier((self.key[0], self.mac, self.proto))
+
 
 @dataclass
 class _Group:
@@ -162,6 +180,9 @@ class Engine:
         # All identities keep their cursor; only material upload groups obtain
         # a full scoring window. Browser ports do not consume those slots.
         self.members = {}
+        # Index existing groups, not copies of connection metadata. Multiple
+        # MACs can share a socket and every alias must participate in vetoes.
+        self.socket_groups = {}
         self.missing = {}
         self.ignored = {}
         self.holds = {}
@@ -270,6 +291,11 @@ class Engine:
         members.discard(key)
         if not members:
             self.members.pop(flow.group)
+            socket = flow.group[2:]
+            aliases = self.socket_groups[socket]
+            aliases.remove(flow.group)
+            if not aliases:
+                del self.socket_groups[socket]
         identity = self._tuple(flow)
         if self.tuples.get(identity) == key:
             del self.tuples[identity]
@@ -536,7 +562,10 @@ class Engine:
             flow.guards.add(veto[1])
         self.flows[key] = flow
         self.tuples[tuple_key] = key
-        self.members.setdefault(group_key, set()).add(key)
+        if group_key not in self.members:
+            self.members[group_key] = set()
+            self.socket_groups.setdefault(group_key[2:], []).append(group_key)
+        self.members[group_key].add(key)
         group = self.groups.get(group_key)
         if group is not None:
             group.members = self.members[group_key]
@@ -605,8 +634,7 @@ class Engine:
     def _protect(self, flow, raw):
         # DNS association is sufficient to honor an explicit opt-out, never
         # sufficient to add PCDN points or extend a hint to other connections.
-        if any(domain_matches(raw.get(name), self.settings['allow_domains'])
-               for name in ('host_server_name', 'dns_host_name')):
+        if domain_allowed(raw, self.settings):
             flow.allow_hint = True
         guard = transport_guard(raw)
         if guard:
@@ -614,14 +642,11 @@ class Engine:
 
     def _enrich(self, flow, raw):
         self._protect(flow, raw)
-        protocol = raw.get('detected_protocol_name')
-        if isinstance(protocol, str) and len(protocol) <= 128:
-            if _protocol_key(flow.protocol) in _GENERIC or _protocol_key(protocol) not in _GENERIC:
-                flow.protocol = protocol
-        application = raw.get('detected_application_name')
-        if isinstance(application, str) and len(application) <= 128:
-            if _protocol_key(flow.application) in _GENERIC or _protocol_key(application) not in _GENERIC:
-                flow.application = application
+        for name in ('protocol', 'application'):
+            label = raw.get('detected_' + name + '_name')
+            if isinstance(label, str) and len(label) <= 128:
+                if _protocol_key(getattr(flow, name)) in _GENERIC or _protocol_key(label) not in _GENERIC:
+                    setattr(flow, name, label)
         host = raw.get('host_server_name')
         if isinstance(host, str) and host:
             try:
@@ -639,11 +664,11 @@ class Engine:
             flow.guards.add('identity_changed')
             self._invalidate_flow(flow, now, 'identity_mismatches')
             return
-        self._protect(flow, raw)
         up, down, total, seen = (raw.get(field) for field in
                                  ('local_bytes', 'other_bytes', 'total_bytes', 'last_seen_at'))
         if (not all(_integer(value) for value in (up, down, total, seen))
                 or up + down > MAX_COUNTER or seen < flow.birth):
+            self._protect(flow, raw)
             self._invalidate_flow(flow, now, 'invalid_events')
             return
         # Classification can arrive with stats, even a repeated/zero report.
@@ -867,31 +892,38 @@ class Engine:
                     guards.add('suppressed')
                 if up < 64 * KIB or up < 3 * max(down, 1):
                     guards.add('not_uploading')
-                threshold_met = value >= self.settings['threshold']
                 rows.append({
-                    'id': _identifier((flow.key, flow.birth)),
+                    **flow.identity(),
                     'group': group_id,
                     'score': value, 'reasons': reasons, 'guards': sorted(guards),
                     'device_score': device_metrics.get(key[:-1], 0),
                     'wait_seconds': round(max(0, wait_until - now), 1),
-                    'threshold_met': threshold_met,
-                    'decision': 'block' if (self.settings['mode'] == 'auto' and threshold_met
-                                            and not guards) else 'observe',
-                    'mac': flow.mac, 'ip': flow.ip, 'peer': flow.peer,
-                    'sport': flow.sport, 'dport': flow.dport, 'proto': flow.proto,
+                    **decision(self.settings, value, guards),
                     'protocol': flow.protocol or ('TCP' if flow.proto == 6 else 'UDP'),
-                    'host': flow.host, 'interface': flow.key[0], 'birth': flow.birth,
+                    'host': flow.host, 'birth': flow.birth,
                     'last_observed': flow.last_observed, 'upload': up, 'download': down,
                     'metrics': dict(metrics),
                 })
         self.last_candidate_count = len(rows)
         return sorted(rows, key=lambda row: (-max(row['score'], row['device_score']), -row['score'], -row['upload'], row['id']))
 
+    def socket_flows(self, sock):
+        for group in self.socket_groups.get(sock, ()):
+            for key in self.members[group]:
+                flow = self.flows[key]
+                if self.tuples.get(self._tuple(flow)) == key:
+                    yield flow
+
+    def socket_protected(self, sock):
+        return any(not flow.closed and (flow.guards or self._allowlisted(flow))
+                   for flow in self.socket_flows(sock))
+
     def fast_metadata(self, now, sockets=None):
         """Identity/protection only; Netify byte totals never enter fast scoring."""
+        if sockets is not None:
+            return [self.fast_flow(flow, now) for sock in sockets for flow in self.socket_flows(sock)]
         return [self.fast_flow(flow, now) for flow in self.flows.values()
-                if (sockets is None or (flow.ip, flow.proto, flow.sport) in sockets)
-                and self.tuples.get(self._tuple(flow)) == flow.key]
+                if self.tuples.get(self._tuple(flow)) == flow.key]
 
     def fast_flow(self, flow, now):
         guards = set(flow.guards)
@@ -904,11 +936,8 @@ class Engine:
         label = (('application', application) if application not in _GENERIC else
                  ('host', flow.host) if flow.host else ('protocol', _protocol_key(flow.protocol)))
         cohort = _identifier((flow.key[0], flow.mac, flow.ip, flow.proto, label))
-        return dict(id=_identifier((flow.key, flow.birth)), group=_identifier(flow.group),
+        return dict(flow.identity(), group=_identifier(flow.group), scope=flow.scope(),
                     cohort=cohort, application=flow.application,
-                    scope=_identifier((flow.key[0], flow.mac, flow.proto)),
-                    interface=flow.key[0], mac=flow.mac, ip=flow.ip, peer=flow.peer,
-                    sport=flow.sport, dport=flow.dport, proto=flow.proto,
                     protocol=flow.protocol or ('TCP' if flow.proto == 6 else 'UDP'),
                     host=flow.host, birth=flow.birth, guards=sorted(guards), closed=flow.closed)
 
@@ -922,10 +951,7 @@ class Engine:
             guards.add('allowlisted')
         if not guards:
             return None
-        return dict(id=_identifier((flow.key, flow.birth)), guards=sorted(guards),
-                    scope=_identifier((flow.key[0], flow.mac, flow.proto)),
-                    interface=flow.key[0], mac=flow.mac, ip=flow.ip, peer=flow.peer,
-                    sport=flow.sport, dport=flow.dport, proto=flow.proto)
+        return dict(flow.identity(), guards=sorted(guards), scope=flow.scope())
 
     def suppress(self, row, until):
         """Remove only the blocked tuple's evidence; retries cannot renew it.
@@ -936,22 +962,21 @@ class Engine:
         """
         if not isinstance(row, dict) or not isinstance(until, (int, float)) or not math.isfinite(until):
             return
-        for flow in self.flows.values():
-            if _identifier((flow.key, flow.birth)) != row.get('id'):
-                continue
-            flow.suppressed_until = max(flow.suppressed_until, until)
-            flow.valid_after = flow.suppressed_until + WINDOW
-            self._sample_count -= len(flow.samples)
-            flow.samples.clear()
-            flow.last_observed = -math.inf
-            key = self._tuple(flow)
-            if key in self.holds or len(self.holds) < MAX_HOLDS:
-                self.holds[key] = flow.suppressed_until
-            else:
-                self._incomplete_until = max(self._incomplete_until, until + WINDOW)
-                self.counters['capacity_drops'] += 1
-            self.counters['suppressions'] += 1
+        key = row_identity(row)
+        flow = self.flows.get(self.tuples.get(key))
+        if not flow or _identifier((flow.key, flow.birth)) != row.get('id'):
             return
+        flow.suppressed_until = max(flow.suppressed_until, until)
+        flow.valid_after = flow.suppressed_until + WINDOW
+        self._sample_count -= len(flow.samples)
+        flow.samples.clear()
+        flow.last_observed = -math.inf
+        if key in self.holds or len(self.holds) < MAX_HOLDS:
+            self.holds[key] = flow.suppressed_until
+        else:
+            self._incomplete_until = max(self._incomplete_until, until + WINDOW)
+            self.counters['capacity_drops'] += 1
+        self.counters['suppressions'] += 1
 
     @staticmethod
     def _tuple(flow):

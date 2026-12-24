@@ -4,18 +4,19 @@ BetterDPI is a LuCI plugin for local traffic analysis on OpenWrt, using Netify t
 
 BetterDPI 是用于 OpenWrt 的本地流量分析 LuCI 插件，通过 Netify 识别设备、应用和网站流量。
 
-## BetterDPI V0.5.0
+## 当前源码 V0.6.0
 
-新版加入流量对账、隧道双向统计和设备归属，修正迟报、重复计量与时间范围切换。Anti-PCDN 加强了对换对端和间歇上传的复核，VPN、代理及放行名单保持优先通行。[发布说明](RELEASE-NOTES.md)
+在「状态 → BetterDPI → 流量分析 → 存储设置」点击「清空历史记录」，确认后清除这台路由器上所有设备、所有时段的流量明细与累计统计。配置和 Anti-PCDN 防护记录保持不变。
+一个 `betterdpid` 常驻进程读取 Netify 本地事件，负责流量统计和可选的 Anti-PCDN。C++17 管理连接、报表与策略，C 处理逐包转发。路由器无需安装 Python。LuCI 菜单、原有设置和 SQLite 数据路径保持不变。
 
-下方通用包包含 LuCI、采集器及按连接执行的 Anti-PCDN。R14.2 逐包服务是独立的 x86_64 可选组件，[源码和构建说明](docs/anti-pcdn-design.md#r14-转发路径与身份确认)随本版提供。
+| OpenWrt | 安装包 | 支持的软件包架构 |
+| --- | --- | --- |
+| 24.10 | IPK | `x86_64`、`aarch64_generic`、`aarch64_cortex-a53` |
+| 25.12 | APK | `x86_64`、`aarch64_generic`、`aarch64_cortex-a53` |
 
-| OpenWrt | 安装包 |
-| --- | --- |
-| 24.10 | [IPK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-24.10-all.ipk) |
-| 25.12 | [APK](https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0/BetterDPI-openwrt-25.12-all.apk) |
+从 0.5.x 首次升级需[按架构安装](INSTALL.md)。逐包功能随主包提供，沿用原有启用状态。只在自动模式、直接转发出口和连接身份均已确认时执行。VPN、代理、已识别的实时音视频和放行名单优先通行。
 
-V0.5.0 adds traffic reconciliation, tunnel attribution and improvements to upload protection. The universal packages include connection-level enforcement. The R14.2 native forwarding module is an optional separate build. [Installation guide](INSTALL.md)
+V0.6.0 uses a single C++17 service and a C packet-processing thread. Choose a package matching the OpenWrt series and package architecture. [Installation and upgrades](INSTALL.md) · [Architecture and local tests](netify-stats/README.md#代码结构与维护边界) · [GitHub Releases](https://github.com/Or1astr/BetterDPI/releases)
 
 ## Features
 
@@ -29,7 +30,8 @@ V0.5.0 adds traffic reconciliation, tunnel attribution and improvements to uploa
 - Supplement Netify's native identification with community classification rules while preserving their sources.
 - Inspect matching rules and reasons for ambiguous or unidentified applications in the application details.
 - Use observed protocols to categorize otherwise unidentified traffic, with shared infrastructure distinguished from application identification.
-- Filter by identification level, search applications and domains, and focus a traffic group to view its devices and trend. Find devices by name, MAC address, or IP.
+- Choose the current hour, 24 hours or 7 days. Totals, rankings and trends share that period. The default is 7 days.
+- Search applications and domains, focus on a service or find a device by name, MAC address or IP. Expand traffic reconciliation to compare WAN observations with interface counters.
 - Inspect collection health and troubleshooting guidance, distinguishing unidentified applications from traffic that could not be attributed to devices.
 - Manually check for a newer GitHub Release and install it from the page after confirmation, with download verification and upgrade status.
 
@@ -45,49 +47,14 @@ V0.5.0 adds traffic reconciliation, tunnel attribution and improvements to uploa
 - 使用社区分类规则补充 Netify 的原生识别，并保留规则来源信息。
 - 在应用明细中查看命中规则，以及多义规则或未识别结果的原因。
 - 扩充 AI 等服务域名规则；无域名流量按已知协议分类，并区分共享基础设施归属与应用识别。
-- 按识别层级筛选、搜索应用与域名，聚焦某类流量查看其设备及趋势；支持按名称、MAC 或 IP 查找设备。
+- 总量、排行和曲线共用统计时段，可选本小时、24 小时或 7 天，默认 7 天。
+- 可搜索应用和域名，按名称、MAC 或 IP 查找设备。展开「流量对账」时才查询 WAN 明细。
 - 查看采集状态与排查建议，区分应用未识别和未能计入设备统计的流量。
 - 在页面手动检查 GitHub 新版本，确认后校验、安装，并查看升级结果。
 
-## Command-line download
-
-Choose the file for your router. For OpenWrt 24.10 use `BetterDPI-openwrt-24.10-all.ipk`. For OpenWrt 25.12 use `BetterDPI-openwrt-25.12-all.apk`. This downloads the file and verifies its SHA-256 checksum against the same release.
-
-选择与你的 OpenWrt 系列匹配的包名。以下命令校验通过后将安装包保存到 `/tmp`。
-
-```sh
-(
-    set -eu
-    betterdpi_package='BetterDPI-openwrt-25.12-all.apk'
-    betterdpi_release='https://github.com/Or1astr/BetterDPI/releases/download/V0.5.0'
-    betterdpi_tmp=$(mktemp -d /tmp/betterdpi-download.XXXXXX)
-    trap 'rm -rf "$betterdpi_tmp"' EXIT
-    cd "$betterdpi_tmp"
-    wget -O "$betterdpi_package" "$betterdpi_release/$betterdpi_package"
-    wget -O SHA256SUMS "$betterdpi_release/SHA256SUMS"
-    awk -v name="$betterdpi_package" '$2 == name { print; n++ } END { exit(n != 1) }' SHA256SUMS > package.sha256
-    sha256sum -c package.sha256
-    mv "$betterdpi_package" "/tmp/$betterdpi_package"
-)
-```
-
 ## Installation
 
-Connect to the router over SSH as `root`. After downloading and verifying the matching package above, install it with the router's package manager:
-
-OpenWrt 24.10.8 (IPK):
-
-```sh
-opkg update && opkg install /tmp/BetterDPI-openwrt-24.10-all.ipk
-```
-
-OpenWrt 25.12.5 (APK):
-
-```sh
-apk update && apk add --allow-untrusted /tmp/BetterDPI-openwrt-25.12-all.apk
-```
-
-The package is named `luci-app-netify-stats` internally. Its dependencies include `netifyd`, `python3`, `python3-sqlite3`, `python3-urllib`, `python3-openssl`, `ca-bundle`, `luci-base`, and `rpcd`; the package manager resolves them from the configured feeds.
+Use the [installation guide](INSTALL.md) to check your architecture, verify the package and upgrade in place. Keep the existing Netify configuration on a working installation. The following setup steps apply to new installations.
 
 ## Netify setup and first use
 
@@ -122,28 +89,14 @@ The package is named `luci-app-netify-stats` internally. Its dependencies includ
    /etc/init.d/netifyd restart
    ```
 
-4. Log in to LuCI and open **Status → DPI Traffic Analysis** (`/cgi-bin/luci/admin/status/netify-stats`). Turn on **Traffic analysis** to start Netify and the statistics collector. Generate some traffic from a LAN device, then refresh the page to view the device, application, and website statistics.
+4. Log in to LuCI and open **Status → BetterDPI → Traffic analysis** (`/cgi-bin/luci/admin/status/betterdpi/traffic`). Turn on **Traffic analysis** to start Netify and the statistics collector. Generate some traffic from a LAN device, then refresh the page to view the device, application, and website statistics.
 5. To collect interface RX/TX statistics, select the router's actual interface under **Interface traffic** and click **Confirm and save**.
 
 See the [detailed documentation](netify-stats/README.md) for storage settings and statistics behavior, [rule sources and rebuilding](netify-stats/rules/README.md), and [interface configuration in the OpenWrt Netify package](https://github.com/openwrt/packages/blob/openwrt-24.10/net/netifyd/files/netifyd.config).
 
 ## 安装
 
-通过 SSH 以 `root` 身份连接路由器。运行上方对应版本的下载命令并通过校验后，使用路由器的包管理器安装：
-
-OpenWrt 24.10.8（IPK）：
-
-```sh
-opkg update && opkg install /tmp/BetterDPI-openwrt-24.10-all.ipk
-```
-
-OpenWrt 25.12.5（APK）：
-
-```sh
-apk update && apk add --allow-untrusted /tmp/BetterDPI-openwrt-25.12-all.apk
-```
-
-软件包内部名称为 `luci-app-netify-stats`，依赖包括 `netifyd`、`python3`、`python3-sqlite3`、`python3-urllib`、`python3-openssl`、`ca-bundle`、`luci-base` 和 `rpcd`；包管理器会从已配置的软件源解析这些依赖。
+请查看[按架构安装与升级](INSTALL.md)。已配置并运行 Netify 的设备可直接核对原有设置。首次安装按以下步骤操作。
 
 ## 配置 Netify 与首次使用
 
@@ -178,7 +131,7 @@ apk update && apk add --allow-untrusted /tmp/BetterDPI-openwrt-25.12-all.apk
    /etc/init.d/netifyd restart
    ```
 
-4. 登录 LuCI，打开 **状态 → DPI 流量分析**（`/cgi-bin/luci/admin/status/netify-stats`），开启 **流量分析**，启动 Netify 与统计采集器。让一台 LAN 设备产生流量后，刷新页面查看设备、应用和网站统计。
+4. 登录 LuCI，打开 **状态 → BetterDPI → 流量分析**（`/cgi-bin/luci/admin/status/betterdpi/traffic`），开启 **流量分析**，启动 Netify 与统计采集器。让一台 LAN 设备产生流量后，刷新页面查看设备、应用和网站统计。
 5. 如需统计网卡 RX/TX 流量，在 **接口流量** 中选择路由器的实际接口，再点击 **确定保存**。
 
 存储设置与统计口径见 [详细文档](netify-stats/README.md)，分类规则见 [规则来源与重建](netify-stats/rules/README.md)，采集接口配置项见 [OpenWrt Netify 软件包配置](https://github.com/openwrt/packages/blob/openwrt-24.10/net/netifyd/files/netifyd.config)。

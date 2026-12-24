@@ -21,3 +21,7 @@ __pycache__/
 /netify-stats/audit_attribution.py
 /netify-stats/measure_compaction.py
 /netify-stats/migrate_storage.py
+
+# Private build inputs and outputs
+/netify-stats/native/.deps/
+/netify-stats/native/.build/

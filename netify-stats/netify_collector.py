@@ -11,13 +11,15 @@ import select
 import sys
 import re
 from collections import OrderedDict
+from contextlib import contextmanager
 
 sys.path.insert(0, '/usr/lib/netify-stats')
 from betterdpi_files import database_files, runtime_directory, write_snapshot
 from netify_accounting import InterfaceAccounting
 from netify_storage import (CollectorSettings, compact_schema, correct_hourly, HourlyWriter,
                             StoragePolicy, stored_protocol)
-from netify_proxy import RedirectMap
+from netify_proxy import RedirectMap, connection_tuple
+from netify_classify import native_rank, normalized_domain, protocol_rank
 from netify_wan import WanAccounting, checked_delta, record_skip, activity_time, MAX_REPORT_AGE
 from netify_features import FeatureBridge
 from netify_minute import MAX_COUNTER, MinuteSeries, RETENTION_MINUTES
@@ -31,20 +33,13 @@ STATUS_PATH = os.path.join(RUNTIME_DIR, "status.json")
 EXPORT_PATH = '/var/run/netifyd/sink-request.json'
 PENDING_LIMIT = 4096
 PENDING_TTL = 60
+LABEL_LIMIT = 1024
 LAN_CURSOR_LIMIT = 16384
 TUNNEL_PENDING_LIMIT = 512
 LAN_METADATA_LIMIT = 8192  # Each index retains its most recently used identities.
 MINUTE_CORRECTION_LIMIT = 16384
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
-HOST_PATTERN = re.compile(r'[a-z0-9_-]+(?:\.[a-z0-9_-]+)+', re.I)
 TRANSPORT_NAMES = {6: 'TCP', 17: 'UDP', 50: 'IPsec ESP', 51: 'IPsec AH'}
-
-
-def host_rank(value):
-    """Prefer an observed domain to an address/placeholder, without DNS I/O."""
-    value = value.strip().rstrip('.')
-    return int(len(value) <= 253 and HOST_PATTERN.fullmatch(value) is not None
-               and not all(char in '0123456789.' for char in value))
 
 
 def lan_counter(value):
@@ -144,6 +139,7 @@ class Collector:
         self.waiting_metadata = OrderedDict()
         # Short-lived TCP candidates allow a late REDIRECT map to correct
         # counters already recorded for the original leg.
+        self.unlabelled = OrderedDict()
         self.original_candidates = OrderedDict()
         self.correction_hours = {}
         self.minute_correction_count = 0
@@ -220,7 +216,8 @@ class Collector:
             return None, None
         if not message.get("internal", False):
             return digest, None
-        redirect = self.proxy.lookup(flow)
+        connection = connection_tuple(flow)
+        redirect = self.proxy.lookup(connection)
         probe = None if redirect else self.tunnel_probe(message.get('interface'), flow)
         if flow.get("other_type") != "remote" and redirect is None and (
                 not probe or self.proxy.is_candidate(flow, self.local_macs)):
@@ -232,36 +229,128 @@ class Collector:
             return digest, None
         application = flow.get("detected_application_name") or "Unknown"
         protocol = flow.get("detected_protocol_name") or "Unknown"
-        protocol_key = protocol.strip().casefold()
-        if protocol_key in ('', 'unknown', 'unclassified'):
+        rank = protocol_rank(protocol)
+        if not rank:
             protocol = TRANSPORT_NAMES.get(flow.get('ip_protocol'), 'Unknown')
-            protocol_rank = int(protocol != 'Unknown')
-        else:
-            protocol_rank = 1 if protocol_key in ('tcp', 'udp') else 2
-        host = flow.get('host_server_name') or flow.get('dns_host_name')
-        rank = host_rank(host) if host else 0
-        dns_host = flow.get('dns_host_name')
-        if not rank and dns_host and dns_host != host and host_rank(dns_host):
-            host, rank = dns_host, 1
+            rank = protocol_rank(protocol)
+        # A server name observed on this connection outranks DNS associations
+        # that may be shared by other services on the same address.
+        server = flow.get('host_server_name') or ''
+        dns_host = flow.get('dns_host_name') or ''
+        server_domain = normalized_domain(server)
+        dns_domain = '' if server_domain else normalized_domain(dns_host)
+        host = server if server_domain else dns_host if dns_domain else server or dns_host
         if not host:
             host = (redirect['remote'] if redirect else flow.get('other_ip' if client_side else 'local_ip')) or 'Unknown'
         return digest, {
             "mac": mac,
             "ip": ip,
             "application": application,
+            "_application_rank": native_rank(application),
             "protocol": protocol,
             "host": host.lower(),
-            "_host_rank": rank,
-            "_protocol_rank": protocol_rank,
+            "_host_rank": 2 if server_domain else int(bool(dns_domain)),
+            "_protocol_rank": rank,
             "redirect": redirect,
             "tunnel_probe": probe,
             # An original TCP leg can precede its conntrack REDIRECT entry.
             # Retain only its tuple so counters can re-check attribution when
             # they arrive; the first export must not permanently classify it.
-            "proxy_probe": {key: flow.get(key) for key in (
-                'ip_protocol', 'local_ip', 'local_port', 'other_ip', 'other_port')}
-                if redirect is None and flow.get('ip_protocol') == 6 and not (probe and probe[2]) else None,
+            "proxy_probe": connection if (redirect is None and connection[0] == 6
+                                          and not (probe and probe[2]) and None not in connection) else None,
         }
+
+    def remember_unlabelled(self, digest, meta, row, upload, download, flows):
+        # One unresolved row per live identity, not one object per packet.
+        # Do not infer the contribution from aggregate totals or Netify exports.
+        if (not meta.get('birth') or meta['_protocol_rank'] == 3
+                or meta['_application_rank']):
+            self.unlabelled.pop(digest, None)
+            return
+        previous = self.unlabelled.get(digest)
+        if previous and previous[1] == meta['birth'] and previous[2] == row:
+            expires, birth, _, up, down, count = previous
+            self.unlabelled[digest] = (expires, birth, row, up+upload, down+download, count+flows)
+            return
+        self.unlabelled[digest] = (time.monotonic()+PENDING_TTL, meta['birth'], row, upload, download, flows)
+        self.unlabelled.move_to_end(digest)
+        if len(self.unlabelled) > LABEL_LIMIT:
+            self.unlabelled.popitem(last=False)
+            self.lan_stats['label_evictions'] = self.lan_stats.get('label_evictions', 0)+1
+
+    def correct_label(self, digest, birth, old, metadata):
+        """Move a proven contribution within one device/hour, never replay it."""
+        self.check_batch()
+        self.sync_retention()
+        item = self.unlabelled.get(digest)
+        if not item:
+            return
+        expires, recorded, row, up, down, count = item
+        if (not old or recorded != birth or time.monotonic() >= expires
+                or row[1:3] != (metadata['mac'], metadata['ip'])
+                or old.get('redirect') or metadata.get('redirect')
+                or old.get('proxy_probe') != metadata.get('proxy_probe')
+                or (metadata.get('tunnel_probe') and metadata['tunnel_probe'][2])):
+            self.unlabelled.pop(digest, None)
+            return
+        # Do not replace an earlier explicit server name by another one,
+        # or upgrade solely on a cached DNS association.
+        if old['_host_rank'] == 2 and old['host'] != metadata['host']:
+            self.unlabelled.pop(digest, None)
+            return
+        native = metadata['application']
+        specific = metadata['_application_rank'] == 2
+        server = metadata['_host_rank'] == 2 and old['_host_rank'] < 2
+        vpn = metadata['_protocol_rank'] == 3
+        if not (specific or server or vpn):
+            return
+        target = (*row[:3], native if specific else row[3],
+                  stored_protocol(metadata['protocol'], None), metadata['host'] if server else row[5])
+        if target == row:
+            return
+        # A later REDIRECT correction must still subtract exactly this TCP
+        # leg. Do not move a subset if its minute provenance cannot be split.
+        candidate = None
+        probe = old.get('proxy_probe')
+        if probe:
+            candidate = self.original_candidates.get((digest[0], probe))
+            if (not candidate or candidate['digest'] != digest
+                    or candidate['entries'].get(row) != (up, count)):
+                self.unlabelled.pop(digest, None)
+                return
+        try:
+            with self.hourly_change():
+                moved = correct_hourly(self.db, row, upload=up, download=down, flows=count, remove_empty=True)
+                if moved:
+                    self.writer.write((*target, up, down, count), in_savepoint=True)
+        except sqlite3.Error:
+            if not self.db.in_transaction:
+                raise
+            # Failure to improve a label must not interrupt byte collection.
+            self.unlabelled.pop(digest, None)
+            self.lan_stats['label_write_errors'] = self.lan_stats.get('label_write_errors', 0)+1
+            return
+        self.unlabelled.pop(digest, None)
+        if not moved:
+            return
+        if candidate:
+            entries = candidate['entries']
+            del entries[row]
+            u, n = entries.get(target, (0, 0))
+            entries[target] = (u+up, n+count)
+            minutes = candidate.get('minutes', {})
+            for key in tuple(minutes):
+                if key[2] == row:
+                    dest = (*key[:2], target)
+                    self.minute_correction_count -= int(dest in minutes)
+                    minutes[dest] = minutes.get(dest, 0)+minutes.pop(key)
+        record_skip(self.lan_stats, 'label_corrected', up, down)
+
+    def forget_flow(self, digest):
+        # The hourly dedup cursor and an outstanding REDIRECT correction
+        # outlive metadata, but a label may never cross a flow incarnation.
+        self.flows.pop(digest, None)
+        self.unlabelled.pop(digest, None)
 
     def update_metadata(self, message):
         if message.get('internal') is False:
@@ -275,18 +364,18 @@ class Collector:
             if birth < prior['birth']:
                 return
             if birth > prior['birth']:
-                self.flows.pop(key, None)
+                self.forget_flow(key)
                 self.expire_tunnel(key, 'tunnel_reused')
                 probe = prior.get('proxy_probe')
                 if probe:
-                    self.drop_original_candidate((key[0], (probe['ip_protocol'], probe['local_ip'],
-                                                  probe['local_port'], probe['other_ip'], probe['other_port'])))
+                    self.drop_original_candidate((key[0], probe))
         digest, metadata = self.normalize_metadata(message)
         if not digest:
             return
         digest = (message.get('interface', ''), digest)
         if metadata is None or metadata['mac'] in self.local_macs:
-            self.flows.pop(digest, None)
+            self.expire_tunnel(digest, 'tunnel_unresolved')
+            self.forget_flow(digest)
             flow = message.get('flow') or {}
             if metadata is None and self.proxy.is_candidate(flow, self.local_macs):
                 # Conntrack may not yet be in the cached snapshot. Let the
@@ -316,15 +405,27 @@ class Collector:
         self.waiting_metadata.pop(digest, None)
         self.excluded.pop(digest, None)
         old = self.flows.get(digest, {})
-        if birth:
-            old['birth'] = birth
+        if digest in self.tunnel_wait:
+            # A refreshed flow can supply the redirect before the next socket
+            # counter arrives. Only transfer the queue for the exact same leg.
+            probe = old.get('tunnel_probe')
+            mapping = metadata.get('redirect')
+            same_leg = (probe and mapping and mapping['role'] == 'redirect'
+                        and self.probe_tuple(probe) == connection_tuple(f))
+            if (not old or (old['ip'], old['mac']) != (metadata['ip'], metadata['mac'])
+                    or (probe != metadata.get('tunnel_probe') and not same_leg)):
+                self.expire_tunnel(digest, 'tunnel_reused')
         if old:
-            for field in ('host', 'protocol'):
+            for field in ('host', 'protocol', 'application'):
                 rank_key = '_' + field + '_rank'
                 if metadata[rank_key] < old.get(rank_key, 0):
                     metadata[field], metadata[rank_key] = old[field], old[rank_key]
+        if digest in self.unlabelled:
+            self.correct_label(digest, birth, old, metadata)
+        if birth:
+            old['birth'] = birth
         for key, value in metadata.items():
-            if value and not (key == 'application' and value.strip().casefold() in ('unknown', 'unclassified')) and value != 'Unknown':
+            if value and value != 'Unknown':
                 old[key] = value
             elif key not in old:
                 old[key] = value
@@ -334,26 +435,36 @@ class Collector:
         if len(self.flows) > LAN_METADATA_LIMIT:
             # A later delta takes the existing bounded metadata recovery path.
             # The hourly dedup identity survives eviction independently.
-            self.flows.popitem(last=False)
+            self.forget_flow(next(iter(self.flows)))
             self.metadata_evictions += 1
         if self.proxy.want_egress and not (old['tunnel_probe'] and old['tunnel_probe'][2]):
             self.proxy.observe_client(old['ip'], old['mac'])
+        redirect = old.get('redirect')
         probe = old.get('proxy_probe')
-        if probe and all(probe.get(key) is not None for key in (
-                'ip_protocol', 'local_ip', 'local_port', 'other_ip', 'other_port')):
-            identity = (probe['ip_protocol'], probe['local_ip'],
-                        probe['local_port'], probe['other_ip'], probe['other_port'])
-            key = (digest[0], identity)
+        if redirect and redirect['role'] == 'original':
+            probe = redirect['connection']
+            old['proxy_probe'] = None
+        if probe:
+            key = (digest[0], probe)
             candidate = self.original_candidates.get(key)
-            if candidate is None or candidate['digest'] != digest:
+            # A final upload may outlive its metadata while REDIRECT is still
+            # resolving. Reuse only the same live object or an explicit birth.
+            if candidate and (candidate['digest'] != digest or (
+                    prior is not old and not (birth and candidate['birth'] == birth))):
                 self.drop_original_candidate(key)
-                candidate = {'digest': digest, 'entries': {}, 'last': time.monotonic()}
-            candidate['last'] = time.monotonic()
-            self.original_candidates[key] = candidate
-            self.original_candidates.move_to_end(key)
-            self.expire_original_candidates()
+                candidate = None
+            if not redirect:
+                if candidate is None:
+                    candidate = {'digest': digest, 'entries': {}}
+                candidate['birth'] = old.get('birth')
+                candidate['last'] = time.monotonic()
+                self.original_candidates[key] = candidate
+                self.original_candidates.move_to_end(key)
+                self.expire_original_candidates()
         if old.get('redirect'):
             self.reconcile_original(digest[0], old['redirect']['connection'])
+            if digest in self.tunnel_wait:
+                self.retry_tunnels(time.monotonic(), digest)
         self.replay_pending(digest)
 
     def expire_original_candidates(self):
@@ -391,6 +502,7 @@ class Collector:
                     self.minute_correction_count -= 1
 
     def reconcile_original(self, interface, connection):
+        self.check_batch()
         self.sync_retention()
         self.expire_original_candidates()
         key = (interface, connection)
@@ -400,10 +512,7 @@ class Collector:
         corrected_rows = set()
         removed_upload = candidate.get('pruned_upload', 0)
         if candidate['entries']:
-            if not self.db.in_transaction:
-                self.db.execute('BEGIN IMMEDIATE')
-            self.db.execute('SAVEPOINT proxy_correction')
-            try:
+            with self.hourly_change():
                 for row, (upload, flow_inc) in candidate['entries'].items():
                     bucket = row[0]
                     duplicate = flow_inc if self.has_seen(bucket, interface, connection) else 0
@@ -412,19 +521,11 @@ class Collector:
                         corrected_rows.add(row)
                     # Session counters include history removed by retention.
                     removed_upload += upload
-                self.db.execute('RELEASE proxy_correction')
-            except Exception:
-                if self.db.in_transaction:
-                    self.db.execute('ROLLBACK TO proxy_correction')
-                    self.db.execute('RELEASE proxy_correction')
-                self.writer.clear_cache()
-                self.seen_generation += 1
-                self.dedup_entries = None
-                raise
         self.drop_original_candidate(key)
         self.upload -= removed_upload
         original = self.flows.get(candidate['digest'])
-        if original:
+        if (original and original.get('proxy_probe') == connection
+                and original.get('birth') == candidate['birth']):
             # A subsequent socket delta must use the now-known mapping too.
             original['redirect'] = {'role': 'original', 'local_client': True,
                                     'connection': connection}
@@ -458,11 +559,15 @@ class Collector:
         if not buckets:
             return
         self.minutes.prune_hours(buckets, stored_rows_pruned=True)
+        for key, item in tuple(self.unlabelled.items()):
+            if item[2][0] in buckets:
+                del self.unlabelled[key]
         affected = self.seen.intersection(buckets)
-        if affected:
-            for bucket in affected:
-                self.forget_bucket(bucket)
-            # Old archive batches normally have no active dedup keys.
+        for bucket in affected:
+            self.forget_bucket(bucket)
+        # Even when the temporary table has aged out, an active flow can
+        # remember its last corrected hour. Invalidate that shortcut too.
+        if affected or any(b + 3600 >= self.seen_latest - MAX_REPORT_AGE for b in buckets):
             self.seen_generation += 1
         for candidate in self.original_candidates.values():
             for row in tuple(candidate['entries']):
@@ -478,7 +583,13 @@ class Collector:
     def seen_identity(identity):
         # Keep native digests separate from proxy tuples without hashing or
         # truncating: deduplication must not introduce collisions.
-        return (1, json.dumps(identity, separators=(',', ':'))) if isinstance(identity, tuple) else (0, identity)
+        if not isinstance(identity, tuple):
+            return 0, identity
+        if identity[0] == 'lan':
+            # Keep the digest compact. Kinds 0 and -1 are reserved for
+            # undated flows and translated tuples, respectively.
+            return identity[2], identity[1]
+        return -1, json.dumps(identity, separators=(',', ':'))
 
     def has_seen(self, bucket, interface, identity):
         return self.db.execute('''SELECT 1 FROM temp.seen_flows
@@ -500,14 +611,32 @@ class Collector:
         self.seen.remove(bucket)
         self.seen_needs_vacuum = True
 
-    def write_lan_delta(self, row, now, interface, identity, already_counted, upload, download, cursor=None):
-        # Keep this event inside the collector's normal batched commit. A
-        # failed first write must not advance either dedup or the latest IP.
+    @contextmanager
+    def hourly_change(self, timestamp=None):
+        """One atomic write or correction inside the normal batched commit."""
         if not self.db.in_transaction:
             self.db.execute('BEGIN IMMEDIATE')
-        bucket, mac, ip = row[:3]
-        self.db.execute('SAVEPOINT lan_delta')
+        self.db.execute('SAVEPOINT hourly_change')
         try:
+            yield
+            self.db.execute('RELEASE hourly_change')
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK TO hourly_change')
+                self.db.execute('RELEASE hourly_change')
+                self.writer.clear_cache()
+                self.seen_generation += 1
+                self.dedup_entries = None
+            else:
+                # SQLite may have aborted the whole batch, including cursors.
+                self.rollback_collection()
+            if timestamp is not None:
+                self.minutes.note_gap(timestamp, 'hourly_write_errors')
+            raise
+
+    def write_lan_delta(self, row, now, interface, identity, already_counted, upload, download, cursor=None):
+        bucket, mac, ip = row[:3]
+        with self.hourly_change(now):
             flow_inc = 0 if already_counted else int(self.mark_seen(bucket, interface, identity))
             device_id = self.writer.write((*row, upload, download, flow_inc), in_savepoint=True)
             self.db.execute('''INSERT INTO device_latest VALUES (?,?,?) ON CONFLICT(mac)
@@ -521,20 +650,10 @@ class Collector:
                     trimmed = self.db.execute('''DELETE FROM temp.lan_cursors WHERE (interface,digest) IN
                         (SELECT interface,digest FROM temp.lan_cursors ORDER BY updated LIMIT 256)''').rowcount
                 self.db.execute('INSERT OR REPLACE INTO temp.lan_cursors VALUES (?,?,?,?,?,?)', values)
-            self.db.execute('RELEASE lan_delta')
-            if cursor:
-                self.lan_count += int(new)-trimmed
-                if trimmed:
-                    self.minutes.counters['cursor_evictions'] += trimmed
-        except Exception:
-            if self.db.in_transaction:
-                self.db.execute('ROLLBACK TO lan_delta')
-                self.db.execute('RELEASE lan_delta')
-            self.writer.clear_cache()
-            self.seen_generation += 1
-            self.dedup_entries = None
-            self.minutes.note_gap(now, 'hourly_write_errors')
-            raise
+        if cursor:
+            self.lan_count += int(new)-trimmed
+            if trimmed:
+                self.minutes.counters['cursor_evictions'] += trimmed
         return device_id, flow_inc
 
     def pop_pending(self, sequence):
@@ -562,9 +681,6 @@ class Collector:
                 raise
 
     def queue_pending(self, message, now, upload, download):
-        if len(self.pending_stats) >= PENDING_LIMIT:
-            sequence = next(iter(self.pending_stats))
-            self.discard_pending(self.pop_pending(sequence), 'metadata_capacity')
         key = (message.get('interface', ''), message['flow']['digest'])
         self.pending_sequence += 1
         sequence = self.pending_sequence
@@ -573,11 +689,14 @@ class Collector:
                    'internal': True, 'flow': {'digest': key[1],
                    'local_bytes': upload, 'other_bytes': download}}
         for field in ('first_seen_at', 'last_seen_at', 'total_bytes'):
-            if type(message['flow'].get(field)) is int:
-                pending['flow'][field] = message['flow'][field]
+            if message['flow'].get(field) is not None:
+                pending['flow'][field] = lan_counter(message['flow'][field])
         # Keep wall-clock arrival time for hour assignment; use elapsed time
         # for expiry so NTP adjustments cannot prematurely discard or extend
         # the recovery window. Explicit old arrivals retain their existing age.
+        if len(self.pending_stats) >= PENDING_LIMIT:
+            oldest = next(iter(self.pending_stats))
+            self.discard_pending(self.pop_pending(oldest), 'metadata_capacity')
         age = max(0, time.time() - now)
         expires = time.monotonic() + PENDING_TTL - age
         self.pending_stats[sequence] = (now, pending, expires)
@@ -585,16 +704,37 @@ class Collector:
         if upload or download:
             self.minutes.track_metadata(now, 1)
 
-    def _finish_tunnel(self, digest, reason=None):
+    def _finish_tunnel(self, digest, reason=None, *, expired_at=None):
         items = self.tunnel_wait.pop(digest, ())
-        for msg, arrival, expiry, mac, ip, reverse in items:
+        if expired_at is not None:
+            # Preserve each later delta's own recovery window. New arrivals
+            # should not expire with the oldest queued report on this flow.
+            for i, item in enumerate(items):
+                if item[2] > expired_at:
+                    self.tunnel_wait[digest] = items[i:]
+                    items = items[:i]
+                    break
+        for index, (msg, arrival, expiry, mac, ip, reverse) in enumerate(items):
             self.tunnel_wait_count -= 1
-            self.minutes.track_device(arrival, mac, ip, -1, failed=bool(reason))
+            u, d = (msg['flow'][name] for name in ('local_bytes', 'other_bytes'))
+            if u or d:
+                self.minutes.track_device(arrival, mac, ip, -1, failed=bool(reason))
             if reason:
-                u, d = (msg['flow'][name] for name in ('local_bytes', 'other_bytes'))
-                record_skip(self.lan_stats, reason, d if reverse else u, u if reverse else d)
+                if u or d:
+                    record_skip(self.lan_stats, reason, d if reverse else u, u if reverse else d)
+                if msg.get('type') == 'flow_purge':
+                    self.forget_flow(digest)
             else:
-                self.add_stats(msg, arrival, retry=True, routed_retry=True)
+                try:
+                    self.add_stats(msg, arrival, retry=True, routed_retry=True)
+                except Exception:
+                    # Rollback covers this event only. Keep the remaining
+                    # entries with their original deadlines and wait counts.
+                    if index + 1 < len(items):
+                        self.tunnel_wait[digest] = items[index+1:]
+                    if u or d:
+                        self.minutes.track_device(arrival, mac, ip, 0, failed=True)
+                    raise
 
     def expire_tunnel(self, digest, reason):
         self._finish_tunnel(digest, reason)
@@ -609,7 +749,31 @@ class Collector:
         self.tunnel_wait.setdefault(digest, []).append((msg, now, time.monotonic()+40,
                                                        meta['mac'], meta['ip'], reverse))
         self.tunnel_wait_count += 1
-        self.minutes.track_device(now, meta['mac'], meta['ip'], 1)
+        if saved['local_bytes'] or saved['other_bytes']:
+            self.minutes.track_device(now, meta['mac'], meta['ip'], 1)
+
+    def confirmed_local(self, interface, key, alias):
+        return (not alias and self.accounting.local_destination(interface, key[1], key[3])
+                and self.proxy.local_service(key))
+
+    @staticmethod
+    def probe_tuple(probe):
+        key, reverse, _ = probe
+        return (key[0], key[3], key[4], key[1], key[2]) if reverse else key
+
+    def resolve_waiting_redirect(self, meta, key):
+        # A proxy listener and its mapping may arrive after the first LAN
+        # counter. A listener alone cannot distinguish a proxy from local I/O.
+        if key[0] != 6 or key[4] not in self.proxy.ports:
+            return False
+        mapping = self.proxy.lookup(self.probe_tuple(meta['tunnel_probe']))
+        if not mapping or mapping['role'] != 'redirect':
+            return False
+        meta['redirect'] = mapping
+        meta['tunnel_probe'] = None
+        if not meta['_host_rank']:
+            meta['host'] = mapping['remote']
+        return True
 
     def retry_tunnels(self, now, only=None):
         keys = (only,) if only else tuple(self.tunnel_wait)
@@ -617,22 +781,37 @@ class Collector:
             items = self.tunnel_wait.get(digest)
             if not items:
                 continue
+            if now >= items[0][2]:
+                self._finish_tunnel(digest, 'tunnel_unresolved', expired_at=now)
+                if digest not in self.tunnel_wait:
+                    continue
             meta = self.flows.get(digest)
+            if meta and meta.get('redirect'):
+                self._finish_tunnel(digest)
+                continue
             if not meta or not meta.get('tunnel_probe'):
                 self.expire_tunnel(digest, 'tunnel_unresolved')
                 continue
             key = meta['tunnel_probe'][0]
-            original, _ = self.proxy.tunnel_alias(key) or (key, None)
-            if now >= items[0][2]:
-                self.expire_tunnel(digest, 'tunnel_unresolved')
-            elif self.accounting.tunnel_route(digest[0], original[1], original[3]):
+            alias = self.proxy.tunnel_alias(key)
+            original, _ = alias or (key, None)
+            if (self.accounting.tunnel_route(digest[0], original[1], original[3])
+                    or (not alias and self.resolve_waiting_redirect(meta, key))
+                    or self.confirmed_local(digest[0], key, alias)):
+                # Socket owners or a direct conntrack event may have arrived
+                # since the first delta. Replay through the same evidence gate.
                 self._finish_tunnel(digest)
 
-    def add_stats(self, message, received_at=None, retry=False, routed_retry=False):
+    def check_batch(self):
+        # SQLite can abort a transaction before the next delta. Metadata-only
+        # events can also amend previous rows, so check before either path.
         if self.minutes.marker is not None and not self.db.in_transaction:
             marker = self.db.execute('SELECT token FROM temp.minute_transaction WHERE id=1').fetchone()
             if marker != (self.minutes.marker,):
                 self.rollback_collection()
+
+    def add_stats(self, message, received_at=None, retry=False, routed_retry=False):
+        self.check_batch()
         if self.batch_counters is None:
             self.batch_counters = (self.upload, self.download, self.events, self.proxy_upload, self.proxy_download)
         self.sync_retention()
@@ -650,6 +829,18 @@ class Collector:
         # must never advance this watermark after an intervening NTP rollback.
         if not retry:
             self.seen_latest = now
+        # Validate the incarnation *before* processing an empty purge or
+        # enqueuing a tunnel event. A stale final event must not close its successor.
+        birth = meta.get('birth', 0) if meta else 0
+        seen = lan_counter(flow.get('last_seen_at'))
+        report_birth = lan_counter(flow.get('first_seen_at'))
+        if birth and (report_birth and birth != report_birth or seen and seen < birth):
+            record_skip(self.lan_stats, 'identity_mismatch', upload, download)
+            if upload or download:
+                self.minutes.unassigned(now)
+                self.unattributed_upload += upload
+                self.unattributed_download += download
+            return
         if digest in self.tunnel_wait and not routed_retry and meta:
             self.defer_tunnel(digest, message, now, meta, self.tunnel_wait[digest][0][5])
             self.retry_tunnels(time.monotonic(), digest)
@@ -668,7 +859,7 @@ class Collector:
                     # Keep the end marker behind earlier deltas. Recovery must
                     # not leave a completed flow in the active metadata cache.
                     self.queue_pending(message, now, upload, download)
-                self.flows.pop(digest, None)
+                self.forget_flow(digest)
                 if retry or digest not in self.pending_by_digest:
                     self.waiting_metadata.pop(digest, None)
             return
@@ -680,33 +871,25 @@ class Collector:
             return
         self.flows.move_to_end(digest)
         arrival = now
-        birth = meta.get('birth', 0)
-        seen = lan_counter(flow.get('last_seen_at'))
-        report_birth = lan_counter(flow.get('first_seen_at'))
         total = lan_counter(flow['total_bytes']) if flow.get('total_bytes') is not None else None
         previous = None
         cursor = None
         if total is not None:
             previous = self.db.execute('SELECT birth,total,seen FROM temp.lan_cursors WHERE interface=? AND digest=?',
                                        digest).fetchone()
-        if birth and (report_birth and birth != report_birth or seen and seen < birth):
-            record_skip(self.lan_stats, 'identity_mismatch', upload, download)
-            self.minutes.unassigned(now)
-            self.unattributed_upload += upload
-            self.unattributed_download += download
-            return
         birth = birth or report_birth
         if seen and not (now-MAX_REPORT_AGE)*1000 <= seen <= (now+5)*1000:
             record_skip(self.lan_stats, 'invalid_time', upload, download)
             self.minutes.track_device(now, meta['mac'], meta['ip'], 0, failed=True)
             return
-        reason, gap = checked_delta(previous, birth, total, seen, upload+download)
+        reported_bytes = upload + download
+        reason, gap = checked_delta(previous, birth, total, seen, reported_bytes)
         if reason:
             record_skip(self.lan_stats, reason, upload, download)
             if reason != 'duplicates':
                 self.minutes.track_device(now, meta['mac'], meta['ip'], 0, failed=True)
             if message.get('type') == 'flow_purge' and reason == 'duplicates':
-                self.flows.pop(digest, None)
+                self.forget_flow(digest)
             return
         if meta.get('proxy_probe'):
             late_redirect = self.proxy.lookup(meta['proxy_probe'])
@@ -716,7 +899,9 @@ class Collector:
         redirect = meta.get('redirect')
         tunnel = None
         device_mac = meta['mac']
-        identity = digest[1]
+        # A digest can be reused within an hour. Only split when an explicit
+        # start time exists. NAT legs still share their conntrack identity.
+        identity = ('lan', digest[1], birth) if birth else digest[1]
         host = meta['host']
         if redirect:
             if (digest[0], redirect['connection']) in self.original_candidates:
@@ -737,16 +922,18 @@ class Collector:
             original, leg = alias or (key, None)
             tunnel = self.accounting.tunnel_route(digest[0], original[1], original[3])
             if local and not tunnel:
-                direct = self.proxy._recent(key)
-                if not alias and ((direct and direct[1] and direct[1][0][0] == key[1]) or
-                                  (self.accounting.local_destination(digest[0], key[1], key[3])
-                                   and self.proxy.local_listener(key))):
-                    # A confirmed LAN-originated local service, e.g. gateway DNS.
+                local_reason = self.confirmed_local(digest[0], key, alias)
+                if local_reason:
+                    # Diagnostics are device-relative and never part of WAN totals.
+                    sent, received = (download, upload) if reverse else (upload, download)
+                    record_skip(self.lan_stats, local_reason, sent, received)
                     self.minutes.counters['local_service_events'] += 1
                     if message.get('type') == 'flow_purge':
-                        self.flows.pop(digest, None)
+                        self.forget_flow(digest)
                     return
                 if not routed_retry:
+                    if not alias and self.accounting.local_destination(digest[0], key[1], key[3]):
+                        self.proxy.owner_requested = True
                     self.defer_tunnel(digest, message, now, meta, reverse)
                 else:
                     record_skip(self.lan_stats, 'tunnel_unresolved', upload, download)
@@ -777,10 +964,7 @@ class Collector:
             cursor = ((*digest, retained_birth, total, seen, updated), previous is None)
         else:
             self.minutes.counters['without_cumulative'] += 1
-        now = activity_time(arrival, previous, birth, total, seen,
-                            lan_counter(flow.get('local_bytes')) + lan_counter(flow.get('other_bytes')), self.lan_stats)
-        if routed_retry:
-            record_skip(self.lan_stats, 'tunnel_recovered', upload, download)
+        now = activity_time(arrival, previous, birth, total, seen, reported_bytes, self.lan_stats)
         bucket = now - (now % 3600)
         # Recovery can interleave the previous hour with current events. Keep
         # both sets during the bounded replay window instead of clearing the
@@ -789,32 +973,43 @@ class Collector:
         for old_bucket in tuple(self.seen):
             if old_bucket < oldest:
                 self.forget_bucket(old_bucket)
-        seen_key = identity
+        # A report can supply first_seen_at after this flow already counted
+        # under its undated key. Keep that key through this hour only.
+        if (birth and identity[0] == 'lan' and meta.get('_counted_bucket') == bucket
+                and meta.get('_counted_key') == digest[1]):
+            identity = digest[1]
         # An active flow usually produces many deltas in the same hour. Cache
         # only its last successful key on metadata that is removed at purge;
         # completed identities remain exact in the compact temporary table.
-        already_counted = (bucket in self.seen and meta.get('_counted_bucket') == bucket
-                           and meta.get('_counted_key') == seen_key
+        # A certain activity timestamp may be up to two hours older than
+        # arrival. Use the live identity even after the hour table expires.
+        already_counted = (meta.get('_counted_bucket') == bucket
+                           and meta.get('_counted_key') == identity
                            and meta.get('_counted_generation') == self.seen_generation)
         row = (bucket, device_mac, meta['ip'], meta['application'], stored_protocol(meta['protocol'], tunnel), host)
-        device_id, flow_inc = self.write_lan_delta(row, now, digest[0], seen_key, already_counted, upload, download, cursor)
+        device_id, flow_inc = self.write_lan_delta(row, now, digest[0], identity, already_counted, upload, download, cursor)
+        if birth:
+            meta['birth'] = birth
         if redirect:
             self.proxy_upload += upload
             self.proxy_download += download
         minute_candidate = None
         if not redirect and meta.get('proxy_probe'):
-            probe = meta['proxy_probe']
-            identity = (probe['ip_protocol'], probe['local_ip'], probe['local_port'],
-                        probe['other_ip'], probe['other_port'])
-            candidate = self.original_candidates.get((digest[0], identity))
+            key = (digest[0], meta['proxy_probe'])
+            candidate = self.original_candidates.get(key)
             if candidate and candidate['digest'] == digest:
                 minute_candidate = candidate
+                candidate['birth'] = meta.get('birth')
                 candidate['last'] = time.monotonic()
                 self.correction_hours[bucket] = candidate['last'] + PENDING_TTL
-                self.original_candidates.move_to_end((digest[0], identity))
+                self.original_candidates.move_to_end(key)
                 previous_upload, previous_flow = candidate['entries'].get(row, (0, 0))
                 candidate['entries'][row] = (previous_upload + upload,
                                              previous_flow + flow_inc)
+        if not redirect and not tunnel and message.get('type') != 'flow_purge':
+            self.remember_unlabelled(digest, meta, row, upload, download, flow_inc)
+        else:
+            self.unlabelled.pop(digest, None)
         # The chart receives only the delta already accepted by accounting.
         # A single numeric row per device/minute is flushed with that same
         # transaction; it is never added back into the hourly traffic totals.
@@ -832,16 +1027,19 @@ class Collector:
         if accepted and minute_candidate is not None and minute_upload:
             self.minute_correction_count += int(correction_key not in entries)
             entries[correction_key] = entries.get(correction_key, 0) + minute_upload
-        meta['_counted_bucket'], meta['_counted_key'] = bucket, seen_key
-        meta['_counted_generation'] = self.seen_generation
-        if retry and not routed_retry:
+        if not already_counted:
+            meta['_counted_bucket'], meta['_counted_key'] = bucket, identity
+            meta['_counted_generation'] = self.seen_generation
+        if routed_retry:
+            record_skip(self.lan_stats, 'proxy_recovered' if redirect else 'tunnel_recovered', upload, download)
+        elif retry:
             self.recovered_stats += 1
         self.events += 1
         self.upload += upload
         self.download += download
         self.last_event = max(self.last_event, arrival)
         if message.get("type") == "flow_purge":
-            self.flows.pop(digest, None)
+            self.forget_flow(digest)
 
     def discard_pending(self, item, reason):
         flow = item[1]['flow']
@@ -952,7 +1150,8 @@ class Collector:
             "unattributed_download": self.unattributed_download,
             "export_error": self.export_error,
             "wan": dict(self.wan.stats, attribution_error=self.proxy.egress_error),
-            "lan_meter": dict(self.lan_stats, tunnel_pending=self.tunnel_wait_count),
+            "lan_meter": dict(self.lan_stats, tunnel_pending=self.tunnel_wait_count,
+                              label_pending=len(self.unlabelled), label_limit=LABEL_LIMIT),
             "connection_events": dict(self.proxy.event_stats, subscribed=self.proxy.event_socket is not None),
             "interface_error": self.accounting.error,
             "tunnel_error": self.accounting.tunnel_error or getattr(self.accounting, 'tunnel_sample_error', ''),
@@ -987,6 +1186,8 @@ class Collector:
             if features:
                 features.tick()
             self.expire_original_candidates()
+            while self.unlabelled and next(iter(self.unlabelled.values()))[0] <= now_mono:
+                self.unlabelled.popitem(last=False)
             self.recover_metadata()
             self.proxy.refresh_owners(now_mono)
             if self.proxy.want_egress and now_mono-self.proxy.egress_updated >= 30:
@@ -1021,6 +1222,9 @@ class Collector:
             self.batch_counters = None
         self.lan_count = self.db.execute('SELECT COUNT(*) FROM temp.lan_cursors').fetchone()[0]
         self.wan.cursor_count = self.db.execute('SELECT COUNT(*) FROM temp.wan_cursors').fetchone()[0]
+        self.unlabelled.clear()
+        self.original_candidates.clear()
+        self.minute_correction_count = 0
         self.minutes.reset_pending('collection_commit_failed')
         self.writer.clear_cache()
         self.seen_generation += 1

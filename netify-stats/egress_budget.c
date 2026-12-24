@@ -15,6 +15,7 @@
 #define GROUP_FLOOR MIB
 #define RESUME_FLOOR (64 * KIB)
 #define VERIFIED_ROUNDS 3u
+#define RECEIVERS 4u
 #define HOLD_MS 12000ULL
 #define RECHECK_MARGIN (16 * KIB)
 #define RECHECK_GAP_MS 1500ULL
@@ -25,15 +26,19 @@ struct receiver {
 };
 struct cohort {
     uint64_t cookie, last, next_expiry, expires, generation;
-    uint64_t sent, received, reserved, first, middle, last_tick, evidence;
-    uint64_t seen[64], receipt_start, handoff_until;
-    unsigned int nreceipts, ticks, armed, socket_port, rounds;
+    uint64_t sent, received, reserved, first, middle, last_tick, evidence_floor;
+    uint64_t seen[64], receipt_start, handoff_until, handoff_since, armed_since;
+    uint64_t pending[RECEIVERS], recent[VERIFIED_ROUNDS][RECEIVERS];
+    unsigned int nreceipts, ticks, armed, socket_port, rounds, expired, same_port;
+    uint32_t handoff_epoch;
     struct receiver votes[NETS];
 };
 struct member {
     uint64_t cookie, key, net, generation, sent, received, stopped_until, offered, sample_start;
-    uint32_t ports, packets, last_data;
-    unsigned char lent, hit, reversed;
+    uint32_t ports, last_data, handoff_epoch;
+    unsigned char packets, local_source; /* Packet count saturates at four. */
+    unsigned char lent:1, hit:3, reversed:1, prefix_vote:1, voted:1, probation:1;
+    unsigned char pass_reason;
 };
 
 size_t cohort_size(void) { return sizeof(struct cohort); }
@@ -43,10 +48,15 @@ static void reset_proof(struct cohort *g, uint64_t now)
 {
     g->next_expiry = now + PROOF_MS;
     g->expires = g->armed = g->nreceipts = g->ticks = 0;
-    g->socket_port = g->rounds = 0;
-    g->evidence = g->sent = g->received = 0;
+    g->socket_port = g->rounds = g->expired = 0;
+    g->sent = g->received = 0;
+    /* The initial binding can authenticate an older prefix. A subsequent
+     * invalidation bars it even when the reverse check ran before binding. */
+    if (g->generation) g->evidence_floor = now;
+    g->receipt_start = g->armed_since = 0;
     g->first = g->middle = g->last_tick = 0;
     g->generation++;
+    memset(g->recent, 0, sizeof g->recent);
     memset(g->seen, 0, sizeof g->seen);
     memset(g->votes, 0, sizeof g->votes);
 }
@@ -60,10 +70,22 @@ void betterdpi_revoke_group(struct cohort *g)
 }
 
 uint64_t group_forwarded(const struct cohort *g) { return g->reserved; }
-void handoff_deadline(struct cohort *g, uint64_t until) { g->handoff_until = until; }
+void refresh_handoff(struct cohort *g, uint64_t now, uint64_t until)
+{
+    /* A new grant after a withdrawal or a gap must not resurrect an old
+     * hold, even if there were no packets during the gap. */
+    if (until > now && g->handoff_until <= now) {
+        if (!++g->handoff_epoch) g->handoff_epoch++;
+        g->handoff_since = now;
+    }
+    g->handoff_until = until;
+}
+void handoff_deadline(struct cohort *g, uint64_t until) { refresh_handoff(g, g->last, until); }
 unsigned int last_hit_type(const struct member *m) { return m->hit; }
 uint64_t hold_end(const struct member *m) { return m->stopped_until; }
 int direction_released(const struct member *m) { return m->reversed != 0; }
+unsigned int last_pass_reason(const struct member *m) { return m->pass_reason; }
+uint64_t proof_generation(const struct cohort *g) { return g->generation; }
 
 int bind_member(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
                 uint64_t network, uint32_t ports, uint64_t now)
@@ -141,19 +163,18 @@ static int enough(struct cohort *g, uint64_t now)
         for (n = 0; n < distinct; n++) if (pairs[n] == r->ports) break;
         if (n == distinct && distinct < 3) pairs[distinct++] = r->ports;
     }
-    g->evidence = total;
     g->socket_port = socket_port;
     return qualified >= 4 && distinct == 3 && total >= GROUP_FLOOR;
 }
 
 /* A collision only withholds credit. It never creates another witness. */
-static int mark_network(struct cohort *g, uint64_t net)
+static int new_network(struct cohort *g, uint64_t net, int remember)
 {
     unsigned int hash = (unsigned int)((net * UINT64_C(11400714819323198485)) >> 52);
     uint64_t *word = &g->seen[hash >> 6];
     uint64_t bit = UINT64_C(1) << (hash & 63u);
     if (*word & bit) return 0;
-    *word |= bit;
+    if (remember) *word |= bit;
     return 1;
 }
 
@@ -162,17 +183,53 @@ static int mark_network(struct cohort *g, uint64_t net)
 static void fresh_member(struct cohort *g, struct member *m, uint64_t now,
                          uint64_t margin, unsigned int ratio)
 {
-    if (m->lent || m->sent < margin || m->packets < 4 || m->sent / ratio < m->received) return;
+    if (m->lent || m->hit || m->reversed || m->sample_start < g->armed_since ||
+        now < m->sample_start || now - m->sample_start >= PROOF_MS ||
+        m->sent < margin || m->packets < 4 ||
+        m->sent / ratio < m->received) return;
     m->lent = 1;
-    if (!mark_network(g,m->net)) return;
-    if (!g->nreceipts || now - g->receipt_start > PROOF_MS) {
+    if (!new_network(g, m->net, 1)) {
+        m->probation = 0;
+        return;
+    }
+    if (!g->nreceipts || now - g->receipt_start >= PROOF_MS) {
         g->nreceipts = 0;
         g->receipt_start = now;
+        g->same_port = 1;
     }
-    if (++g->nreceipts == 4) {
-        if (g->rounds < VERIFIED_ROUNDS) g->rounds++;
-        g->expires = now + CONFIRM_MS;
+    m->voted = 1;
+    if ((m->ports >> 16) != g->socket_port) g->same_port = 0;
+    g->pending[g->nreceipts++] = m->key;
+    if (g->nreceipts == RECEIVERS) {
+        memmove(g->recent+1, g->recent, sizeof g->recent - sizeof g->recent[0]);
+        memcpy(g->recent[0], g->pending, sizeof g->pending);
+        if (!g->same_port) g->rounds = 0;
+        else if (g->rounds < VERIFIED_ROUNDS) g->rounds++;
+        if (g->expires < now + CONFIRM_MS) g->expires = now + CONFIRM_MS;
+        g->expired = 0;
         g->nreceipts = 0;
+    }
+}
+
+/* Never return a withdrawn network to the pool. A late reversal can
+ * disqualify a pending vote, the last extension or an older socket round. */
+static void withdraw_vote(struct cohort *g, struct member *m)
+{
+    if (!m->voted) return;
+    m->voted = 0;
+    for (unsigned i=0; i<g->nreceipts; i++) if (g->pending[i] == m->key) {
+        g->pending[i] = g->pending[--g->nreceipts];
+        return;
+    }
+    for (unsigned i=0; i<VERIFIED_ROUNDS; i++) {
+        for (unsigned j=0; j<RECEIVERS; j++) if (g->recent[i][j] == m->key) {
+            if (g->rounds > i) g->rounds = i;
+            if (!i) {
+                g->expires = g->armed_since + CONFIRM_MS;
+                g->nreceipts = 0;
+            }
+            return;
+        }
     }
 }
 
@@ -219,13 +276,29 @@ uint64_t accepted_prefix(struct cohort *g, struct member *m, uint64_t now,
     g->reserved += p.total;
     if (!p.recent || p.recent > 8*MIB || p.recent > p.total || p.large > p.recent/256 ||
         !p.start || p.start > p.last || now-p.start >= PROOF_MS || now-p.last > 1500) return 0;
+    /* A prefix straddling expiry is accounting only. The bound member can
+     * still qualify on new growth, with its reverse evidence intact. */
+    if (p.start <= g->evidence_floor || (g->armed && now >= g->expires) ||
+        (!g->armed && g->handoff_epoch > 1 &&
+            now < g->handoff_until && p.start < g->handoff_since)) return 0;
     if (!g->armed && now >= g->next_expiry) prune(g, now);
     g->last = now;
     m->sample_start = p.start;
     m->last_data = (uint32_t)p.last;
     m->sent = m->offered = p.recent;
-    m->packets = p.large;
-    if (g->armed) return p.recent;
+    m->packets = p.large >= 4 ? 4 : p.large;
+    if (g->armed) {
+        /* The proof must predate the entire prefix. Do not use old
+         * traffic revealed by a late label to extend a newer cohort. */
+        m->prefix_vote = p.start >= g->armed_since;
+        m->local_source = 1;
+        if (!m->prefix_vote) m->lent = 1;
+        return p.recent;
+    }
+    if (now < g->handoff_until) {
+        m->handoff_epoch = g->handoff_epoch;
+        return p.recent;
+    }
     struct receiver *r = vote(g,m,now);
     if (!r) return 0;
     if (p.start < r->since) r->since = p.start;
@@ -249,6 +322,7 @@ static void restart_member(struct member *m, uint64_t now)
     m->sample_start = now;
     m->sent = m->offered = m->packets = m->last_data = 0;
     m->stopped_until = 0;
+    m->prefix_vote = 0;
     m->lent = 1;
 }
 
@@ -270,8 +344,14 @@ int decide(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
     /* Only a repeatedly corroborated socket can resume. Other ports and
      * applications never inherit the longer probation. */
     int established = g->socket_port && g->rounds >= VERIFIED_ROUNDS;
-    if (g->armed && now >= g->expires && (!established || now-g->expires >= CONFIRM_MS))
+    if (g->armed && now >= g->expires && (!established || now-g->expires >= CONFIRM_MS)) {
         reset_proof(g, now);
+        g->expired = 1;
+    } else if (g->armed && now >= g->expires && !g->expired) {
+        /* Probation must start with an empty ballot. */
+        g->nreceipts = 0;
+        g->expired = 1;
+    }
     if (!g->armed && now >= g->next_expiry) prune(g, now);
     g->last = now;
     if (m->generation != g->generation || (!g->armed && now >= g->handoff_until &&
@@ -279,17 +359,28 @@ int decide(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
         m->generation = g->generation;
         m->sample_start = now;
         m->sent = m->received = m->packets = m->lent = m->stopped_until = 0;
-        m->hit = m->reversed = m->offered = m->last_data = 0;
+        /* Only a new CT binding can donate again after a hit or a release. */
+        m->prefix_vote = m->probation = m->voted = m->offered = m->last_data = 0;
     }
     int same = g->armed && established && g->socket_port == (m->ports >> 16);
     int resume = g->armed && now >= g->expires;
-    int local = g->armed && (!resume || same);
-    int external = !local && now < g->handoff_until;
+    int external = (!g->armed || resume) && now < g->handoff_until;
+    if (!resume || external || m->sample_start < g->expires) m->probation = 0;
+    else if (same && !m->probation && !m->hit && !m->lent && new_network(g, m->net, 0))
+        m->probation = 1;
+    int local = g->armed && (!resume || (same && m->probation));
     int authorized = local || external;
-    if (m->stopped_until && (now >= m->stopped_until || !authorized)) {
-        m->received = 0;
+    /* A new source must earn its own hold. Fresh, unassisted growth in
+     * the gap can count, but bytes under the earlier permission cannot. */
+    int changed = (m->local_source && !local) ||
+                  (m->handoff_epoch && (!external || m->handoff_epoch != g->handoff_epoch));
+    if ((m->stopped_until && (now >= m->stopped_until || !authorized)) ||
+        (changed && (m->sent || m->stopped_until))) {
+        if (m->stopped_until && now >= m->stopped_until) m->received = 0;
         restart_member(m, now);
     }
+    m->local_source = local;
+    m->handoff_epoch = external ? g->handoff_epoch : 0;
     if (direction == 2) {
         m->received += bytes;
         if (!g->armed) {
@@ -297,42 +388,62 @@ int decide(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
             struct receiver *r = vote(g, m, now);
             if (r) r->received += bytes;
         }
-        /* Reply traffic is compared to the offered load during a hold only.
-         * Blocked bytes never qualify as fresh proof after the hold. */
-        if (m->stopped_until && (bytes >= 16*KIB ||
+        /* Account for acknowledgements of the offered load during a hold.
+         * Renewal decisions, however, may use only forwarded data. */
+        if ((m->hit || m->voted) && (bytes >= 16*KIB ||
                 (m->received > 2048 && m->offered / 8 < m->received))) {
+            withdraw_vote(g, m);
             m->reversed = 1;
             m->stopped_until = 0;
-        }
+        } else if (m->voted && m->received > 2048 && m->sent / 8 < m->received)
+            withdraw_vote(g, m);
         return 0;
     }
-    if ((m->hit || external) && !m->stopped_until && m->packets &&
+    if ((m->hit || external || resume) && !m->stopped_until && m->packets &&
         (uint32_t)now-m->last_data > RECHECK_GAP_MS)
         restart_member(m, now);
+    if (m->prefix_vote && (uint32_t)now-m->last_data > RECHECK_GAP_MS)
+        m->lent = 1;
     m->offered += bytes;
-    uint64_t margin = resume ? RESUME_FLOOR : (m->hit || external) ? RECHECK_MARGIN :
+    uint64_t margin = resume && local ? RESUME_FLOOR : (m->hit || external) ? RECHECK_MARGIN :
                       same ? 4*KIB : MARGIN;
     unsigned int ratio = (resume || same || m->hit || external) ? 16 : 8;
     if (authorized && m->stopped_until && now < m->stopped_until && bytes >= 256) return 1;
     if (authorized && !m->reversed && bytes >= 256 && m->packets >= 4 &&
         m->sent >= margin && m->sent / ratio >= m->received &&
         (!m->hit || now-m->sample_start >= 10)) {
+        /* A newly bound receiver can already have passed its entire
+         * qualifying burst before the first authenticated packet. Count
+         * only the recent, already forwarded part, never the rejected
+         * packet, a retry, an expired proof or an external handoff. */
+        uint32_t age = (uint32_t)now - m->last_data;
+        if (m->prefix_vote && local && !resume && !m->hit && !m->lent &&
+            age <= RECHECK_GAP_MS && now - age >= g->receipt_start)
+            fresh_member(g, m, now - age, margin, ratio);
         m->hit = (m->hit ? RECHECK_HIT : INITIAL_HIT) | (external ? HANDOFF_HIT : 0);
         m->stopped_until = now + HOLD_MS;
         return 1;
     }
     /* All eligible members spend the SAME counter, including all validation
      * traffic and port changes. Even the safety bypass counts in the result. */
+    if (!authorized)
+        m->pass_reason = (resume || g->expired) ? EXPIRED_PROOF : NO_PROOF;
+    else if (bytes < 256) m->pass_reason = SMALL_PACKET;
+    else if (m->reversed) m->pass_reason = REVERSED_MEMBER;
+    else if (m->sent < margin || m->packets < 4) m->pass_reason = MEMBER_WARMUP;
+    else if (m->sent / ratio < m->received) m->pass_reason = RETURN_RATIO;
+    else m->pass_reason = RECHECK_WAIT;
     g->reserved += bytes;
+    if (!m->sent) m->sample_start = now;
     m->sent += bytes;
     if (bytes >= 256) {
         if (m->hit && !m->packets) m->sample_start = now;
-        m->packets++;
+        if (m->packets < 4) m->packets++;
         m->last_data = (uint32_t)now;
     }
     if (g->armed) {
-        if (authorized && !m->stopped_until) fresh_member(g, m, now, margin, ratio);
-    } else if (!m->hit) {
+        if (local && !m->stopped_until) fresh_member(g, m, now, margin, ratio);
+    } else if (!external && !m->hit && !m->reversed) {
         struct receiver *r = vote(g, m, now);
         if (!r) return 0;
         g->sent += bytes;
@@ -343,10 +454,12 @@ int decide(struct cohort *g, struct member *m, uint64_t cookie, uint64_t key,
         }
         if (bytes >= 256) growth(g,now);
         if (bytes >= 256 && enough(g, now)) {
+            g->expired = 0;
+            g->armed_since = now;
             g->armed = 1;
             g->expires = now + CONFIRM_MS;
             for (unsigned int i=0; i<NETS && g->votes[i].net; i++)
-                mark_network(g, g->votes[i].net);
+                new_network(g, g->votes[i].net, 1);
         }
     }
     return 0;

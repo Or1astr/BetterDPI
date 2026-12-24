@@ -1,0 +1,26 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+unset pkgname PKG_UPGRADE
+
+# Upgrades keep both user settings and the pre-existing inline opt-in.
+rc=0
+/usr/sbin/betterdpid prerequisites || rc=$?
+case "$rc" in
+    0|3) ;;
+    4) echo 'BetterDPI: configure Netify local socket and JSON export before enabling.' >&2 ;;
+    *) echo 'BetterDPI: cannot read saved configuration.' >&2; exit 1 ;;
+esac
+# Remove the obsolete procd instance, if installed by the separate 0.5 add-on.
+# Only the service name owned by this package is touched.
+if [ -e /usr/sbin/betterdpi-inline ]; then
+    ubus call service delete '{"name":"betterdpi-inline"}' >/dev/null 2>&1 || :
+fi
+/etc/init.d/netify-stats stop || exit 1
+if [ "$rc" -eq 0 ]; then
+    /etc/init.d/netify-stats enable || exit 1
+    /etc/init.d/netify-stats start || exit 1
+else
+    /etc/init.d/netify-stats disable || exit 1
+fi
+/etc/init.d/rpcd restart >/dev/null 2>&1 || echo 'BetterDPI: rpcd reload failed.' >&2
+exit 0

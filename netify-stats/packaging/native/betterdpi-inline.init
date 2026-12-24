@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+# Compatibility switch. The netify-stats daemon owns the packet thread.
+START=98
+STOP=9
+EXTRA_COMMANDS="status running"
+
+# rc.common only removes two-digit stop links. 0.5.6 uses K9.
+if [ "${action:-}" = disable ]; then
+    legacy_link="${IPKG_INSTROOT:-}/etc/rc.d/K9betterdpi-inline"
+    if [ "$(readlink "$legacy_link")" = ../init.d/betterdpi-inline ]; then
+        rm -f "$legacy_link" || exit 1
+    fi
+fi
+
+# Package managers auto-start every init script. Only an operator or the
+# existing S98 boot link may opt in to inline processing.
+if [ -n "${IPKG_INSTROOT:-}" ] || [ "${pkgname:-}" = luci-app-netify-stats ] || [ -n "${PKG_UPGRADE:-}" ]; then
+    case "${action:-}" in
+        enable|start) exit 0 ;;
+        stop) [ "${PKG_UPGRADE:-}" != 1 ] || exit 0 ;;
+    esac
+fi
+
+start() {
+    /usr/sbin/betterdpid inline-on
+}
+stop() { /usr/sbin/betterdpid inline-off; }
+status() { /usr/sbin/betterdpid inline-status; }
+running() { status; }

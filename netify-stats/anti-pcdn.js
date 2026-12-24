@@ -43,6 +43,10 @@ function guardName(code) {
 }
 function diagnosticName(code) {
 	var names = {
+		verified_leases: _('Verified connection rules'), upload_hit_leases: _('Rules with an upload drop'),
+		download_hit_leases: _('Rules with a download drop'), direct_wan_unverified: _('Direct WAN checks declined'),
+		connection_ended: _('Connection ended before installation'), connection_replaced: _('Connection replaced before installation'),
+		candidate_stale: _('Expired candidates'), action_errors: _('Execution errors'),
 		flow_identities: _('Connection identities'), active_groups: _('Full observation windows'),
 		closed_cursors: _('Completed connection replay guards'),
 		samples: _('Time buckets'), ignored_identities: _('Excluded identities'), recovery_requests: _('Metadata recovery requests'),
@@ -314,8 +318,8 @@ return view.extend({
 		if (available && data.stale === false && settings.enabled === true && readiness.supported === false)
 			messages.push(E('p', {class: 'alert-message warning'}, _('This forwarding path cannot currently enforce automatic blocks. Scoring and observation continue.') + ' ' + text(readiness.reason)));
 		if (runtime.fast_path && available && data.stale === false) {
-			messages.push(E('p', {}, _('Fast detection combines ports and checks new bytes every second. Bursts need 8 uploading peers; rotating uploads need 4 peers across 3 networks and 2 MiB of distributed evidence. A 30-minute lookback does not require waiting 30 minutes.')));
-			if (fastPath.upload_only) messages.push(E('p', {}, _('Only uploads can be blocked. Sustained uploads to four independent networks can prepare a rule for a new peer. It takes effect only after further upload growth. VPNs, proxies, recognized calls and allowed traffic stay exempt.')));
+			messages.push(E('p', {}, _('Uploads are checked across ports every second. Heavy uploads to three separate networks can trigger a connection check. A 30-minute lookback does not require waiting 30 minutes.')));
+			if (fastPath.upload_only) messages.push(E('p', {}, _('Only uploads can be blocked. A conditional rule takes effect only if that connection keeps uploading. VPNs, proxies, recognized calls and allowed traffic stay exempt.')));
 			messages.push(E('p', {}, _('Fast peer diversity counts IPv4 addresses and IPv6 /64 prefixes; multiple addresses do not prove multiple machines.')));
 			if (fastPath.error) messages.push(E('p', {class: 'alert-message warning'}, _('Fast detection unavailable:') + ' ' + text(fastPath.error)));
 			if (object(fastPath.history).error || fastPath.checkpoint_error) messages.push(E('p', {class: 'alert-message warning'}, _('Distribution history unavailable:') + ' ' + text(object(fastPath.history).error || fastPath.checkpoint_error)));
@@ -405,9 +409,16 @@ return view.extend({
 		dom.content(this.leasesPanel, table([_('Device and connection'), _('Rule state'), _('Time remaining'), _('Action')], leaseRows));
 		var diagnostics = [];
 		if (runtime.timestamp) diagnostics.push(E('p', {}, _('Last runtime update:') + ' ' + new Date(Number(runtime.timestamp) * 1000).toLocaleString()));
+		var counts = object(runtime.counters);
+		if (counts.verified_leases || counts.direct_wan_unverified)
+			diagnostics.push(E('p', {}, ['nftables', 'verified_leases', 'upload_hit_leases', 'download_hit_leases', 'direct_wan_unverified'].map(function(key) {
+				return key === 'nftables' ? key : diagnosticName(key) + ' ' + text(counts[key] || 0);
+			}).join(' · ')));
+		if (object(runtime.auto_audit).action_dropped)
+			diagnostics.push(E('p', {class:'alert-message warning'}, _('Some enforcement events could not be recorded.')));
 		if (runtime.inline) {
 			var inline = object(runtime.inline), stats = object(inline.stats);
-			diagnostics.push(E('p', {}, (inline.revision === 14 ? 'R14' : 'R13') + ' · NFQUEUE · ' + (inline.active === true ? _('Running') : _('Stopped')) +
+			diagnostics.push(E('p', {}, (inline.revision === 14 ? 'R14' + (inline.patch ? '.' + text(inline.patch) : '') : 'R13') + ' · NFQUEUE · ' + (inline.active === true ? _('Running') : _('Stopped')) +
 				(inline.error ? ' (' + text(inline.error) + ')' : '')));
 			if (inline.active === true) diagnostics.push(E('p', {}, [
 				'NFQUEUE ↑ ' + text(stats.packets) + ' / ' + bytes(stats.bytes),
@@ -426,6 +437,11 @@ return view.extend({
 					_('Timing uncertain') + ' ' + bytes(stats.after_uncertain || 0)
 				].join(' · ')));
 				diagnostics.push(E('p', {}, _('Session totals cover matched groups only. Later firewall rules may still drop packets. Use WAN records to check actual egress.')));
+				if (stats.retired_verdicts)
+					diagnostics.push(E('p', {}, [
+						_('Packets already removed from the queue') + ' ' + text(stats.retired_verdicts),
+						_('Unconfirmed drops among them') + ' ' + text(stats.retired_drop_verdicts || 0)
+					].join(' · ')));
 				if (object(inline.audit).errors || stats.missed_reports)
 					diagnostics.push(E('p', {class: 'alert-message warning'}, _('Some group observations could not be saved.')));
 			}

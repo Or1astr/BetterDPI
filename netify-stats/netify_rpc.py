@@ -16,8 +16,9 @@ from netify_accounting import interface_choices, save_interface, split_interface
 from netify_update import read_status, start_check, start_install
 from netify_wan import query_wan
 from netify_minute import query_series
+from netify_report import HistoryCache
 
-VERSION = "0.5.0"
+VERSION = "0.5.6"
 
 
 DB_PATH = "/tmp/netify-stats/stats.db"
@@ -59,6 +60,36 @@ def device_names():
     return names
 
 
+def expanded_sections(value):
+    """LuCI sends the visible sections. Older callers sent just an app list."""
+    try:
+        sections = json.loads(value or '[]')
+    except (ValueError, TypeError, RecursionError):
+        return [], False
+    if isinstance(sections, dict):
+        apps, wan = sections.get('apps'), sections.get('wan') is True
+    else:
+        apps, wan = sections, True
+    return ([v for v in apps if isinstance(v, str)][:10] if isinstance(apps, list) else []), wan
+
+
+def history_bounds(db, tables, now, all_time):
+    """Only all-time reports need archive start dates. MAX uses the end indexes."""
+    first = last = now
+    for name in tables:
+        archived = name.endswith('_archive')
+        begin = 'first_bucket' if archived else 'bucket'
+        end = 'last_bucket' if archived else 'bucket'
+        if all_time:
+            value = db.execute(f'SELECT MIN({begin}) FROM {name}').fetchone()[0]
+            if value is not None:
+                first = min(first, value)
+        value = db.execute(f'SELECT MAX({end}) FROM {name}').fetchone()[0]
+        if value is not None:
+            last = max(last, value)
+    return first, last
+
+
 def query_summary(params):
     if not isinstance(params, dict):
         params = {}
@@ -70,12 +101,19 @@ def query_summary(params):
     device = str(params.get("device") or "").lower()
     identification, search, application = normalize_filters(
         params.get('identification'), params.get('search'), params.get('application'))
-    trend = 'recent' if params.get('trend') == 'recent' else 'range'
-    minute_trend = trend == 'recent' and not (identification or search or application)
+    filtered = bool(identification or search or application)
+    expanded, include_wan = expanded_sections(params.get('expanded'))
+    # A single period drives the dashboard. Explicit legacy chart requests
+    # retain their rolling 60-minute or hourly response.
+    trend = params.get('trend')
+    if trend != 'recent' and not (trend == 'hour' and hours == 1):
+        trend = 'range'
+    minute_trend = not filtered and trend != 'range'
     now = int(time.time())
     # Exactly N hour buckets, including the partial current bucket. Expose
     # actual bounds rather than advertising an exact rolling time window.
     start = max(0, (now//3600-max(0,hours-1))*3600) if hours else 0
+    timeline_start = max(0, (now//60-59)*60) if minute_trend and trend == 'recent' else start
     names = device_names()
     classifier = Classifier()
     def page_value(key):
@@ -86,12 +124,6 @@ def query_summary(params):
     app_page, device_page = page_value('app_page'), page_value('device_page')
     sort = params.get('sort') if params.get('sort') in ('total','upload','download','flows') else 'total'
     direction = 'asc' if params.get('direction') == 'asc' else 'desc'
-    expanded = params.get('expanded') or '[]'
-    try:
-        expanded = json.loads(expanded)
-        expanded = [v for v in expanded if isinstance(v, str)][:10] if isinstance(expanded, list) else []
-    except (ValueError, TypeError):
-        expanded = []
     config = read_settings_snapshot()
     control = control_status(config['enabled'])
     control['config_error'] = config['config_error']
@@ -132,10 +164,10 @@ def query_summary(params):
         "classification_coverage": empty_classification_coverage(),
         "timeline": [],
         "trend_mode": trend,
-        "trend_fallback": 'filtered' if trend == 'recent' and not minute_trend else '',
+        "trend_fallback": 'filtered' if trend != 'range' and filtered else '',
         "timeline_source": 'device_minutes' if minute_trend else 'hourly',
         "timeline_resolution_seconds": 60 if minute_trend else 3600,
-        "timeline_range_start": max(0, (now//60-59)*60) if minute_trend else start,
+        "timeline_range_start": timeline_start,
         "timeline_range_end": now,
         "minute_history_available": False,
         "devices": [],
@@ -143,7 +175,7 @@ def query_summary(params):
         "hosts": [],
         "interfaces": [],
         "tunnels": [],
-        "wan_interfaces": [],
+        "wan_interfaces": [] if include_wan else None,
         "window_mode": "hour_buckets",
         "vpn_total": {"upload": 0, "download": 0, "flows": 0},
         "interface_choices": interface_choices(),
@@ -157,48 +189,30 @@ def query_summary(params):
     # otherwise retained tracebacks can keep WAL pages pinned indefinitely.
     with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
-        if identification or search or application:
+        if filtered or expanded:
             # Temporary selection keys spill to SQLite's temporary storage;
             # the bounded page cache does not grow with the full result size.
             db.execute('PRAGMA temp_store=FILE')
         db.execute("BEGIN")  # All totals and drill-downs share a consistent snapshot.
-        table = 'hourly_data' if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hourly_data'").fetchone() else 'hourly'
-        has_interfaces = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='interface_hourly'").fetchone())
-        has_wan = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='wan_hourly'").fetchone())
-        tables = [table] + (['interface_hourly'] if has_interfaces else []) + (['wan_hourly'] if has_wan else [])
-        newest = max((db.execute('SELECT MAX(bucket) FROM '+name).fetchone()[0] or 0
-                      for name in tables), default=0)
-        current_bucket = now//3600*3600
-        response['clock_anomaly'] = newest > current_bucket
-        if response['clock_anomaly']:
-            response['clock_warning'] = 'Retained records extend beyond the current system time.'
+        available_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        table = 'hourly_data' if 'hourly_data' in available_tables else 'hourly'
+        history = {table, 'interface_hourly', 'wan_hourly', 'traffic_archive',
+                   'interface_archive', 'wan_archive'} & available_tables
+        first, last = history_bounds(db, history, now, not hours)
         if not hours:
-            oldest = [db.execute('SELECT MIN(bucket) FROM '+name).fetchone()[0] for name in tables]
-            response['range_start'] = min((value for value in oldest if value is not None), default=now)
-            response['range_end'] = max(now, newest)
-        has_archive = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='traffic_archive'").fetchone())
-        if has_archive:
-            boundaries = db.execute('''SELECT MIN(first_bucket),MAX(last_bucket) FROM (
-                SELECT first_bucket,last_bucket FROM traffic_archive UNION ALL
-                SELECT first_bucket,last_bucket FROM interface_archive''' +
-                (' UNION ALL SELECT first_bucket,last_bucket FROM wan_archive' if has_wan else '') + ')').fetchone()
-            if boundaries[0] is not None:
-                if not hours:
-                    response['range_start'] = min(response['range_start'], boundaries[0])
-                    response['range_end'] = max(response['range_end'], boundaries[1])
-                if boundaries[1] > current_bucket:
-                    response['clock_anomaly'] = True
-                    response['clock_warning'] = 'Retained records extend beyond the current system time.'
+            response.update(range_start=first, range_end=last)
+        current_bucket = now//3600*3600
+        if last//3600*3600 > current_bucket:
+            response.update(clock_anomaly=True, clock_warning='Retained records extend beyond the current system time.')
         end = current_bucket if hours else None
-        if has_interfaces:
+        if 'interface_hourly' in history:
             where = 'bucket >= ?' + (' AND bucket <= ?' if end is not None else '')
             args = [start] + ([end] if end is not None else [])
             response['interfaces'] = [dict(row) for row in db.execute('''
                 SELECT name, SUM(download) download, SUM(upload) upload,
                        MIN(since) since, MAX(until) until, SUM(resets) resets
                 FROM interface_hourly WHERE '''+where+' GROUP BY name ORDER BY name', args)]
-        if has_archive and not hours:
+        if 'interface_archive' in history and not hours:
             interfaces = {row['name']: row for row in response['interfaces']}
             for row in db.execute('SELECT name,download,upload,since,until,resets FROM interface_archive'):
                 name = row['name']
@@ -211,7 +225,7 @@ def query_summary(params):
                     interfaces[name]['until'] = max(interfaces[name]['until'], row['until'])
             response['interfaces'] = [interfaces[name] for name in sorted(interfaces)]
         response['interfaces'], response['tunnels'] = split_interface_history(response['interfaces'])
-        if not (device or identification or search or application):
+        if include_wan and not (device or filtered):
             response['wan_interfaces'] = query_wan(db, start, end, now)
             kernel = {row['name']:row for row in response['interfaces']}
             for item in response['wan_interfaces']:
@@ -225,26 +239,32 @@ def query_summary(params):
                     item['interface_since'] = meter['since']
                     item['interface_until'] = meter['until']
         latest_ips = {}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='device_latest'").fetchone():
+        if 'device_latest' in available_tables:
             latest_ips = dict(db.execute('SELECT mac, ip FROM device_latest'))
+        cache = None
+        if (hours == 168 and not (filtered or device or expanded or minute_trend or classifier.error)
+                and 'report_revision' in available_tables):
+            cache = HistoryCache.open(db, DB_PATH, end, classifier.rules_digest, VERSION)
         response.update(aggregate(db, start, device, now, classifier, names, latest_ips,
                                   app_page, device_page, sort, direction, expanded, end=end,
                                   identification=identification, search=search, application=application,
-                                  hourly_timeline=not minute_trend))
+                                  hourly_timeline=not minute_trend, history=cache))
+        if cache is not None:
+            response['history_cache_hit'] = cache.hit
         if minute_trend:
             # Minute records are a short-lived derivative for this chart only.
             # Never add them to totals or invent them from aggregated history.
             # Application/domain filters use the existing classified hour data.
-            minutes = query_series(db, response['timeline_range_start'], now, device=device)
+            minutes = query_series(db, timeline_start, now, device=device)
             response.update(timeline=minutes['timeline'],
                             timeline_resolution_seconds=60,
                             timeline_range_start=minutes['range_start'],
                             timeline_range_end=minutes['range_end'],
                             minute_history_available=minutes['available'])
         elif response['timeline']:
-            response['timeline_range_start'] = response['timeline'][0]['bucket']
+            response['timeline_range_start'] = max(start, response['timeline'][0]['bucket'])
             response['timeline_range_end'] = max(now, response['timeline'][-1]['bucket'])
-        if has_archive and db.execute('SELECT 1 FROM interface_archive LIMIT 1').fetchone():
+        if 'interface_archive' in history and db.execute('SELECT 1 FROM interface_archive LIMIT 1').fetchone():
             response['history_compacted'] = True
     return response
 

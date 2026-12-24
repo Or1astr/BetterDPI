@@ -52,6 +52,33 @@ class UpdateManifestTest(unittest.TestCase):
                 builder.validate_version(version, tag)
         builder.validate_version('1.12.304', 'V1.12.304')
 
+    def test_native_releases_require_the_complete_architecture_matrix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            version = '0.6.0'
+            tag = 'V' + version
+            for series,(sdk,fmt) in builder.TARGETS.items():
+                for arch in builder.ARCHITECTURES:
+                    contents = f'{series}/{arch}'.encode()
+                    (root / f'BetterDPI-{version}-openwrt-{sdk}-{arch}.{fmt}').write_bytes(contents)
+                    (root / f'BetterDPI-openwrt-{series}-{arch}.{fmt}').write_bytes(contents)
+            doc = builder.build_manifest(root,version,tag)
+            self.assertEqual(doc['schema'],2)
+            for series,variants in doc['packages'].items():
+                self.assertEqual(set(variants), {'x86_64','aarch64_cortex-a53','aarch64_generic'})
+                for arch,sample in variants.items():
+                    content = f'{series}/{arch}'.encode()
+                    self.assertEqual(sample['size'],len(content))
+                    self.assertEqual(sample['sha256'],hashlib.sha256(content).hexdigest())
+                    self.assertTrue(sample['filename'].endswith('-'+arch+'.'+sample['format']))
+            fixed = root / 'BetterDPI-openwrt-25.12-aarch64_cortex-a53.apk'
+            fixed.write_bytes(b'wrong')
+            with self.assertRaisesRegex(ValueError,'alias'):
+                builder.build_manifest(root,version,tag)
+            fixed.unlink()
+            with self.assertRaisesRegex(ValueError,'artifact'):
+                builder.build_manifest(root,version,tag)
+
     def test_missing_wrong_version_or_wrong_format_never_produces_descriptor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

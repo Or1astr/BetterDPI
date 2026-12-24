@@ -14,6 +14,11 @@ from netify_accounting import _attributes, _kernel_get
 _ENDPOINTS = re.compile(r'src=(\S+) dst=(\S+) sport=(\d+) dport=(\d+)')
 
 
+def connection_tuple(flow):
+    return (flow.get('ip_protocol'), flow.get('local_ip'), flow.get('local_port'),
+            flow.get('other_ip'), flow.get('other_port'))
+
+
 def _tuples(line):
     fields = line.split(None, 3)
     if len(fields) < 4 or fields[2] not in ('tcp', 'udp'):
@@ -119,6 +124,8 @@ class RedirectMap:
         self.egress_error = ''
         self.tunnel_clients = OrderedDict()
         self.tunnel_nat = {}
+        self.local_queries = set()
+        self.local_pairs = {}
         self.recent = OrderedDict()
         self.event_stats = Counter()
         self.local_addresses = OrderedDict()
@@ -275,14 +282,54 @@ class RedirectMap:
         self.ports, self.socket_owners = self.socket_snapshot(output, services)
         self.bound_services = services
 
-    def local_listener(self, key):
-        # Only used after the kernel has confirmed local delivery and no
-        # translated leg matched. A listener alone never identifies a flow.
-        proto, _, _, address, port = key
-        if not 0 <= time.monotonic()-self.owners_updated < 35:
+    def local_service(self, key):
+        """Called only after a kernel local route and no known tunnel alias.
+
+        A router-originated connection need not have a listening socket.
+        Require its exact inverse or a fresh connected socket in that case.
+        Neither an ambiguous NAT mapping nor a proxy listener is a local hit.
+        """
+        proto, client, sport, address, port = key
+        if proto == 6 and port in self.ports:
             return False
-        return any((proto, ip, port) in self.bound_services
-                   for ip in (address, '::' if ':' in address else '0.0.0.0', '*'))
+        reverse = (proto, address, port, client, sport)
+        outgoing, incoming = self._recent(key), self._recent(reverse)
+        if outgoing or incoming:
+            direct = (client, address, str(sport), str(port))
+            reply = (address, client, str(port), str(sport))
+            if ((outgoing and outgoing[1] != (direct, reply))
+                    or (incoming and incoming[1] != (reply, direct))):
+                return False
+            return 'local_reverse' if incoming else 'local_direct'
+        now = time.monotonic()
+        if 0 <= now-self.egress_updated < 35:
+            if key in self.tunnel_nat:
+                return False
+            if key in self.local_pairs:
+                return self.local_pairs[key]
+        if 0 <= now-self.owners_updated < 35:
+            if self.socket_owners.get(reverse):
+                return 'local_socket'
+            if any((proto, ip, port) in self.bound_services
+                   for ip in (address, '::' if ':' in address else '0.0.0.0', '*')):
+                return 'local_listener'
+        # Piggyback on the existing WAN pass. Never retain the full set of
+        # local conntrack records or initiate a scan for one unresolved flow.
+        if self.want_egress and len(self.local_queries) < 512:
+            self.local_queries.add(key)
+        return False
+
+    @staticmethod
+    def _local_pair(wanted, matched, proto, sides):
+        (client, server, cp, sp), (src, dst, rp, dp) = sides
+        if (server, client, sp, cp) != (src, dst, rp, dp):
+            return
+        forward = (proto, client, int(cp), server, int(sp))
+        reverse = (proto, server, int(sp), client, int(cp))
+        if forward in wanted:
+            matched[forward] = 'local_direct'
+        if reverse in wanted:
+            matched[reverse] = 'local_reverse'
 
     @staticmethod
     def socket_snapshot(output, services=None):
@@ -363,7 +410,7 @@ class RedirectMap:
                                                  timeout=2, stderr=subprocess.PIPE)
                 self.ports, _ = self.socket_snapshot(output)
                 self.ports_updated = now
-            entries, egress, aliases = {}, {}, {}
+            entries, egress, aliases, direct = {}, {}, {}, {}
             scan_started = time.monotonic()
             limited = False
             if self.ports or scan_egress:
@@ -376,6 +423,8 @@ class RedirectMap:
                         if proto == 6 and self.ports:
                             entries.update(self._redirect(sides, self.ports))
                         if scan_egress and proto:
+                            if self.local_queries:
+                                self._local_pair(self.local_queries, direct, proto, sides)
                             if self.tunnel_clients:
                                 self._map_tunnel_nat(aliases, proto, sides)
                             for key, value in self._egress(proto, sides, self.clients, now):
@@ -394,6 +443,8 @@ class RedirectMap:
             if scan_egress:
                 self.egress_entries = egress
                 self.tunnel_nat = aliases if not limited else {}
+                self.local_pairs = direct if not limited else {}
+                self.local_queries.clear()
                 self.egress_updated = now
                 self.egress_error = owner_error or ('Connection tracking snapshot reached its limit.' if limited else '')
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -402,12 +453,12 @@ class RedirectMap:
             if scan_egress:
                 self.egress_entries = {}
                 self.tunnel_nat = {}
+                self.local_pairs.clear()
                 self.egress_updated = now
                 self.egress_error = '; '.join(value for value in (owner_error,str(exc)) if value)
 
     def router_origin(self, flow):
-        key = (flow.get('ip_protocol'), flow.get('local_ip'), flow.get('local_port'),
-               flow.get('other_ip'), flow.get('other_port'))
+        key = connection_tuple(flow)
         event = self._recent(key)
         if not event or not event[1] or key[1] in self.clients:
             return False
@@ -430,8 +481,7 @@ class RedirectMap:
         return valid
 
     def egress_lookup(self, flow):
-        key = (flow.get('ip_protocol'), flow.get('local_ip'), flow.get('local_port'),
-               flow.get('other_ip'), flow.get('other_port'))
+        key = connection_tuple(flow)
         try:
             now = time.monotonic()
             owner = self.socket_owners.get(key) if now-self.owners_updated < 30 else None
@@ -451,14 +501,12 @@ class RedirectMap:
         except TypeError:
             return None, None
 
-    def lookup(self, flow):
+    def lookup(self, key):
         # The map only contains TCP REDIRECT entries. DNS/QUIC/ICMP metadata
         # must not trigger a full conntrack read or a listener subprocess.
-        if flow.get('ip_protocol') != 6:
+        if key[0] != 6:
             return None
         self.refresh()
-        key = (flow.get('ip_protocol'), flow.get('local_ip'), flow.get('local_port'),
-               flow.get('other_ip'), flow.get('other_port'))
         try:
             return self.entries.get(key)
         except TypeError:

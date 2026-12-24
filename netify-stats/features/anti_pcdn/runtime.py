@@ -13,14 +13,13 @@ import threading
 import time
 from betterdpi_files import runtime_directory, runtime_file, write_snapshot
 
-from .config import domain_matches
-from .engine import Engine, remote_endpoint, transport_guard
+from .engine import Engine, domain_allowed, remote_endpoint, row_identity, transport_guard
 from .audit import AutoJournal
 from .scoring import REVOKING_GUARDS
-from .firewall import Firewall, MAX_DEVICE_LEASES, MAX_WAVE_LEASES
+from .firewall import Firewall, MAX_DEVICE_LEASES, MAX_WAVE_LEASES, uses_conditional_budget
 from .observation import ObservationJournal
 from .fast import (EARLY_PATH, FRESH_SAMPLE_SECONDS, FastObserver, HANDOFF_PATH,
-                   LIVE_PATH, LIVE_SOCKET, WAITING_SOCKET, POLL_SECONDS, extended_gate)
+                   LIVE_PATH, LIVE_SOCKET, WAITING_SOCKET, POLL_SECONDS, SocketProtection, extended_gate)
 from .history import peer_key
 from . import conntrack, wave
 
@@ -66,6 +65,50 @@ def project(message, interface):
     return {'type': message['type'], 'internal': True, 'interface': interface, 'flow': flow}
 
 
+def wan_veto(message, endpoints, settings, now, generation=0, limit=MAX_WAN_ENDPOINTS):
+    """Producer-side cache for late classifications. Only vetoes cross into the queue."""
+    kind, raw = message.get('type'), message.get('flow')
+    if kind not in ('flow', 'flow_stats', 'flow_purge') or not isinstance(raw, dict):
+        return None
+    interface, digest = message.get('interface'), raw.get('digest')
+    if (not isinstance(interface, str) or not 0 < len(interface) <= 64
+            or not isinstance(digest, str) or not 0 < len(digest) <= 128):
+        return None
+    key = interface, digest
+    birth = raw.get('first_seen_at')
+    endpoint = remote_endpoint(raw)
+    explicit = endpoint is not None
+    cached = endpoints.get(key)
+    if cached:
+        prior_generation, at, previous_birth, prior = cached
+        if prior_generation != generation or not 0 <= now - at <= WAN_ENDPOINT_AGE:
+            endpoints.pop(key)
+        elif birth is not None and previous_birth is not None and birth != previous_birth:
+            if type(birth) is not int or birth < previous_birth:
+                return None
+            endpoints.pop(key)
+        elif (raw.get('other_type', 'remote') == 'remote'
+              and raw.get('ip_protocol', prior[0]) == prior[0]
+              and raw.get('other_ip', prior[1]) == prior[1]
+              and raw.get('other_port', prior[2]) == prior[2]):
+            # Late labels can repeat only part of a tuple. Every supplied
+            # field must agree. A partial update cannot extend cache lifetime.
+            endpoint = prior
+            if birth is None:
+                birth = previous_birth
+    if kind == 'flow_purge':
+        endpoints.pop(key, None)
+    elif explicit:
+        endpoints[key] = (generation, now, birth if type(birth) is int else None, endpoint)
+        endpoints.move_to_end(key)
+        if len(endpoints) > limit:
+            endpoints.popitem(last=False)
+    if endpoint is None:
+        return None
+    guard = 'allowlisted' if domain_allowed(raw, settings) else transport_guard(raw)
+    return (endpoint, guard) if guard else None
+
+
 class Worker(threading.Thread):
     def __init__(self, settings, router_macs=(), runtime_dir='/tmp/betterdpi-anti-pcdn',
                  engine=None, firewall=None, clock=time.monotonic, wall=time.time):
@@ -89,6 +132,8 @@ class Worker(threading.Thread):
         self.error = ''
         self.last_evaluation = clock()
         self.last_status = 0
+        self.published_anchors = {}
+        self.inline_review_at = 0
         self.last_drop_sample = float('-inf')
         self.rescore_at = None
         self.retries = {}
@@ -112,6 +157,12 @@ class Worker(threading.Thread):
 
     def kernel_event(self, kind, wall, lease, **fields):
         recorded = self.audit.record(kind, wall, lease, **fields)
+        # Unlike an install attempt, a read-back lease and its first nonzero
+        # per-direction counter are distinct, once-per-lease observations.
+        if kind == 'lease_installed':
+            self.counters['verified_leases'] += 1
+        elif kind == 'first_drop' and recorded and fields.get('direction') in ('upload', 'download'):
+            self.counters[fields['direction'] + '_hit_leases'] += 1
         if (recorded and kind == 'first_drop' and fields.get('direction') == 'upload'
                 and self.fast is not None and self.execution_readiness.get('scope') == 'direct_wan'
                 and getattr(self.firewall, 'handoff_supported', None) is not False):
@@ -156,42 +207,8 @@ class Worker(threading.Thread):
         return reason if current != generation else ''
 
     def wan_guard(self, message):
-        """Producer-side cache for late classifications. Only vetoes cross into the queue."""
-        kind, raw = message.get('type'), message.get('flow')
-        if kind not in ('flow', 'flow_stats', 'flow_purge') or not isinstance(raw, dict):
-            return None
-        interface, digest = message.get('interface'), raw.get('digest')
-        if (not isinstance(interface, str) or not 0 < len(interface) <= 64
-                or not isinstance(digest, str) or not 0 < len(digest) <= 128):
-            return None
-        now = self.clock()
-        key = interface, digest
-        birth = raw.get('first_seen_at')
-        endpoint = remote_endpoint(raw)
-        cached = self.wan_endpoints.get(key)
-        if cached:
-            generation, at, previous_birth, prior = cached
-            if generation != self.generation[0] or not 0 <= now - at <= WAN_ENDPOINT_AGE:
-                self.wan_endpoints.pop(key)
-            elif birth is not None and previous_birth is not None and birth != previous_birth:
-                if type(birth) is not int or birth < previous_birth:
-                    return None
-                self.wan_endpoints.pop(key)
-            elif not any(field in raw for field in ('other_ip','other_type','other_port','ip_protocol')):
-                endpoint = prior
-        if kind == 'flow_purge':
-            self.wan_endpoints.pop(key, None)
-        elif endpoint and (kind == 'flow' or 'other_ip' in raw):
-            self.wan_endpoints[key] = (self.generation[0], now, birth if type(birth) is int else None, endpoint)
-            self.wan_endpoints.move_to_end(key)
-            if len(self.wan_endpoints) > MAX_WAN_ENDPOINTS:
-                self.wan_endpoints.popitem(last=False)
-        if endpoint is None:
-            return None
-        guard = transport_guard(raw)
-        if any(domain_matches(raw.get(k), self.settings['allow_domains']) for k in ('host_server_name','dns_host_name')):
-            guard = 'allowlisted'
-        return {'type': 'peer_guard', 'veto': (endpoint, guard)} if guard else None
+        veto = wan_veto(message, self.wan_endpoints, self.settings, self.clock(), self.generation[0])
+        return {'type': 'peer_guard', 'veto': veto} if veto else None
 
     def submit(self, message):
         if self.stopping.is_set():
@@ -247,7 +264,7 @@ class Worker(threading.Thread):
         # time age accurate even if this item briefly waited in the queue.
         opened = self.engine.observe(message, now, wall + now - arrived)
         self.counters['observed_events'] += 1
-        if (self.firewall.leases or self.fast and self.fast.confirmed
+        if (self.firewall.leases or self.fast and (self.fast.confirmed or self.fast.resume_hints)
                 or self.waves and self.waves.groups) and hasattr(self.engine, 'protection_update'):
             key = opened.key if opened is not None else (message['interface'], message['flow'].get('digest'))
             update = self.engine.protection_update(key)
@@ -294,17 +311,20 @@ class Worker(threading.Thread):
         if live:
             # A socket that is later identified as media or exempt can no
             # longer lend its evidence to a speculative peer on that socket.
-            def socket_key(row):
-                return tuple(row.get(k) for k in ('interface', 'mac', 'ip', 'proto', 'sport'))
-            blocked = {socket_key(row) for row in protected}
+            blocked = {wave.socket_key(row) for row in protected}
+            # Also cover an alias that shares an address and source port,
+            # including a supporting socket outside the target's tuple.
+            aliases = (SocketProtection(metadata) if any(
+                l.get('_handoff', {}).get('sports') for l in live.values()) else None)
             for row in metadata:
                 lease = live.get(row.get('id'))
                 if lease and row.get('cohort') and lease['live_cohort'] != row['cohort']:
                     protected.append(dict(lease, guards=['identity_changed']))
             for lease in live.values():
                 proof = lease.get('_witnessed') or lease.get('_handoff')
-                if (socket_key(lease) in blocked or not proof or not self.fast
-                        or proof['generation'] != self.fast.generation):
+                if (wave.socket_key(lease) in blocked or not proof or not self.fast
+                        or proof['generation'] != self.fast.generation
+                        or aliases and lease.get('_handoff', {}).get('sports') and aliases.excludes(lease)):
                     protected.append(dict(lease, guards=['identity_changed']))
         for lease in self.firewall.leases.values():
             if lease.get('_handoff', {}).get('revoked'):
@@ -313,14 +333,14 @@ class Worker(threading.Thread):
             return True
         witnesses = {(r['scope'], peer_key(r['peer'])): r for r in protected if r.get('scope') and r.get('peer')}
         if self.fast is not None:
+            for row in protected:
+                self.fast.forget_socket(row)
             for scope, address in witnesses:
                 self.fast.invalidate_witness(scope, address.split('/')[0])
-        def identity(row):
-            return tuple(row.get(name) for name in ('interface', 'mac', 'ip', 'peer', 'sport', 'dport', 'proto'))
         tokens = {row['id']: row for row in protected}
-        tuples = {identity(row): row for row in protected}
+        tuples = {row_identity(row): row for row in protected}
         for token, lease in list(self.firewall.leases.items()):
-            row = tokens.get(token) or tuples.get(identity(lease))
+            row = tokens.get(token) or tuples.get(row_identity(lease))
             for field in ('_witnessed', '_handoff'):
                 proof = lease.get(field)
                 if proof:
@@ -488,8 +508,16 @@ class Worker(threading.Thread):
         committed = self.firewall.install_wave(rows, self.settings['ban_seconds'], self.clock(), current)
         if not committed:
             self.counters['wave_deferred'] += 1
+            outcome = self.firewall.install_outcome or 'wave_recheck'
+            failed = getattr(self.firewall, 'failed_member', None)
+            if failed and outcome in ('direct_wan_unverified', 'connection_ended', 'connection_replaced', 'candidate_stale'):
+                self.counters[outcome] += 1
             for row in rows:
-                self.audit_decision(row, wall, 'deferred', self.firewall.install_outcome or 'wave_recheck')
+                if failed and row['id'] != failed:
+                    self.audit_decision(row, wall, 'deferred', 'batch_member_unverified')
+                else:
+                    self.audit_decision(row, wall, 'deferred', outcome, kernel_outcome=outcome,
+                                        detail=self.firewall.error if failed else '')
             if any(row['id'] in leases for row in rows):
                 self.clear_leases('wave_rollback_failed', 'unverified_wave')
             return
@@ -518,8 +546,16 @@ class Worker(threading.Thread):
                 self.counters['wave_leases'] += 1
                 self.event('lease_installed', id=lease['id'], score=row['score'], mac=row['mac'])
                 self.waves.committed(row)
-                self.engine.suppress(row, lease['expires'])
-                self.fast.suppress(row, lease['expires'])
+        if not changed:
+            self.suppress_installed((row, lease['expires']) for row, lease in zip(rows, committed))
+
+    def suppress_installed(self, pairs):
+        # One batch sees one lease set after all interrupts and withdrawals.
+        active = [(row, until) for row, until in pairs if row['id'] in self.firewall.leases]
+        for row, until in active:
+            self.engine.suppress(row, until)
+        if active and self.fast is not None:
+            self.fast.suppress_many(active)
 
     def evaluate(self, now, *, fast_only=False):
         self.rescore_at = None
@@ -586,7 +622,8 @@ class Worker(threading.Thread):
             not self.retries.get(row['id'], (0, False))[1],
             -row['score'], -row.get('latest_upload_bytes', 0), -row.get('upload', 0)))
         per_device = Counter(lease.get('mac') for lease in self.firewall.leases.values())
-        handoffs = Counter(lease.get('mac') for lease in self.firewall.leases.values() if lease.get('handoff_gate'))
+        handoffs = Counter(lease.get('mac') for lease in self.firewall.leases.values()
+                           if uses_conditional_budget(lease))
         live_count = Counter(lease.get('mac') for lease in self.firewall.leases.values() if lease.get('live_cohort'))
         for index, row in enumerate(eligible):
             if row.get('threshold_basis') == WAITING_SOCKET and (
@@ -633,6 +670,7 @@ class Worker(threading.Thread):
                 self.fast.track_lease(row, lease)
             elif self.fast is not None and getattr(self.firewall, 'handoff_supported', None) is False:
                 self.fast.confirmed.clear()
+                self.fast.resume_hints.clear()
             interrupted = self.action_interrupted(generation)
             pending = not self.queue.empty()
             if not interrupted and pending:
@@ -668,7 +706,7 @@ class Worker(threading.Thread):
             self.audit_attempt(row, wall, lease)
             if lease:
                 per_device[row['mac']] += 1
-                if lease.get('handoff_gate'):
+                if uses_conditional_budget(lease):
                     handoffs[row['mac']] += 1
                 if lease.get('live_cohort'):
                     live_count[row['mac']] += 1
@@ -689,9 +727,21 @@ class Worker(threading.Thread):
                     suppressed.append((row, uncertain['expires']))
                     self.event('verification_failed', id=row['id'], error=self.firewall.error)
                 waiting = bool(getattr(self.firewall, 'pending_identity', False))
-                self.counters['identity_wait' if waiting else 'action_errors'] += 1
+                outcome = getattr(self.firewall, 'install_outcome', None)
+                if outcome in ('connection_ended', 'connection_replaced', 'candidate_stale'):
+                    self.counters[outcome] += 1
+                else:
+                    # pending_identity controls short retries for several
+                    # safety checks. Only one of them is waiting for an ID.
+                    if waiting:
+                        self.counters['identity_wait' if outcome in (None, 'identity_wait')
+                                      else 'evidence_deferred'] += 1
+                    else:
+                        self.counters['action_errors'] += 1
+                    if outcome == 'direct_wan_unverified':
+                        self.counters['direct_wan_unverified'] += 1
+                    row['execution_error'] = self.firewall.error
                 self.retries[row['id']] = (action_now + (EVALUATE_SECONDS if waiting else 60), waiting)
-                row['execution_error'] = self.firewall.error
             if pending:
                 # New evidence may change the remaining candidates or group score.
                 # Keep the reviewed lease and score again before another install.
@@ -701,11 +751,7 @@ class Worker(threading.Thread):
                 break
         # Plans in this one bounded batch share the same pre-action evidence.
         # Subsequent retries cannot prolong a lease or raise the group score.
-        for row, until in suppressed:
-            if row['id'] in self.firewall.leases:
-                self.engine.suppress(row, until)
-                if self.fast is not None:
-                    self.fast.suppress(row, until)
+        self.suppress_installed(suppressed)
         self.audit_watch(rows, wall)
 
     def request_rescore(self, now, row):
@@ -724,7 +770,9 @@ class Worker(threading.Thread):
         self.last_drop_sample = now
         for lease in self.firewall.leases.values():
             proof = lease.get('_witnessed')
-            if (proof and proof['cohort'] not in self.fast.confirmed
+            # A derived or expired confirmation cannot be sent to the packet
+            # path. Let a new independent lease prove a real hit promptly.
+            if (proof and proof['cohort'] not in self.published_anchors
                     and 0 <= now - proof['observed'] < 5 and 'upload' not in lease.get('drop_first', ())):
                 self.firewall.sample_drops()
                 break
@@ -776,6 +824,49 @@ class Worker(threading.Thread):
             if self.execution_readiness.get('supported') is False and self.firewall.leases:
                 self.clear_leases('capability_cleanup_failed', 'platform_unsupported')
 
+    def inline_rows(self, now, stopped=False):
+        """Only an independent upload hit with up-to-date protection can be shared."""
+        if (not self.fast or not self.audit or stopped or self.stopping.is_set()
+                or not self.connected or not self.cleanup_ready or self.error
+                or not self.execution_readiness.get('supported')
+                or self.execution_readiness.get('scope') != 'direct_wan'
+                or self.applied_generation != self.generation[0]):
+            return [], 'not_ready'
+        if not self.queue.empty():
+            return [], 'pending_observations'
+        if self.fast.last_success is None or not 0 <= now-self.fast.last_success <= FRESH_SAMPLE_SECONDS:
+            return [], 'stale_sample'
+        rows = self.fast.inline_proofs(now)
+        return rows, 'proof_changed' if rows else 'no_current_proof'
+
+    def refresh_inline(self, now):
+        # A drop sample may arrive immediately after the three-second status
+        # tick. Share a changed anchor once, not on every packet or every
+        # calculation of a moving deadline. Never postpone the normal tick.
+        if (not self.fast or not self.audit or not (self.published_anchors or self.fast.confirmed)
+                or now < self.inline_review_at or not self.queue.empty()):
+            return
+        self.inline_review_at = now + 0.4
+        rows, _ = self.inline_rows(now)
+        if {key: stamp for key, stamp, _ in rows} != self.published_anchors:
+            self.counters['inline_change_reviews'] += 1
+            self.publish(now)
+
+    def record_support(self, rows, reason):
+        """Record changes, not each valid heartbeat. Sharing is not a hit."""
+        shared = {key: stamp for key, stamp, _ in rows}
+        if self.audit is not None and self.published_anchors != shared:
+            wall = self.wall()
+            for key in self.published_anchors.keys() - shared.keys():
+                self.audit.record('support_withdrawn', wall, {'group': key}, reason=reason)
+                self.counters['inline_withdrawals'] += 1
+            for key, stamp, expiry in rows:
+                if self.published_anchors.get(key) != stamp:
+                    self.audit.record('support_published', wall, {'group': key},
+                                      observed_ms=stamp, expires_ms=expiry)
+                    self.counters['inline_publications'] += 1
+        self.published_anchors = shared
+
     def publish(self, now, stopped=False):
         leases = []
         for lease in self.firewall.leases.values():
@@ -785,9 +876,13 @@ class Worker(threading.Thread):
             leases[-1].update(remaining=round(remaining, 1), expires_at=self.wall() + remaining)
             leases[-1].update(conditional=bool(lease.get('packet_growth')),
                               upload_hit='upload' in lease.get('drop_first', ()))
+        # Supporting tuples and counters are installation inputs. The UI
+        # only needs their aggregate metrics, never a second copy of peers.
+        candidates = [{k: v for k, v in row.items() if not k.startswith('_')}
+                      if '_support' in row else row for row in self.rows[:50]]
         state = dict(timestamp=self.wall(), enabled=not stopped,
                      mode=self.settings['mode'], connected=self.connected and not stopped,
-                     interface=self.settings['interface'], candidates=self.rows[:50], leases=leases,
+                     interface=self.settings['interface'], candidates=candidates, leases=leases,
                      counters=dict(self.counters), engine_counters=dict(self.engine.counters),
                      error=self.error, executor_error=self.firewall.error,
                      execution_readiness=dict(self.execution_readiness),
@@ -802,13 +897,6 @@ class Worker(threading.Thread):
             state['auto_audit'] = self.audit.status()
         if self.fast is not None:
             state['fast_path'] = self.fast.status(now)
-            if (not stopped and self.connected and self.cleanup_ready and not self.error
-                    and self.audit is not None and self.queue.empty()
-                    and self.execution_readiness.get('supported') and self.execution_readiness.get('scope') == 'direct_wan'
-                    and self.applied_generation == self.generation[0] and hasattr(self.fast, 'inline_proofs')):
-                proofs = self.fast.inline_proofs(now)
-                if proofs:
-                    state['inline_support'] = dict(policy=self.fast.inline_policy, rows=proofs)
             if self.waves:
                 state['fast_path']['wave'] = dict(groups=len(self.waves.groups), **self.waves.counters)
         if hasattr(self.engine, 'coverage'):
@@ -816,13 +904,21 @@ class Worker(threading.Thread):
             state['devices'] = self.engine.device_rows if self.connected and not stopped else []
             self.recovery_keys = tuple(self.engine.missing)
             self.recovery_revision = self.engine.counters['gaps']
+        rows, reason = self.inline_rows(now, stopped)
+        if rows:
+            state['inline_support'] = dict(policy=self.fast.inline_policy, rows=rows)
         payload = json.dumps(state, separators=(',', ':'), allow_nan=False).encode('utf-8')
         if len(payload) > 256 * 1024:
+            state.pop('inline_support', None)
+            rows, reason = [], 'status_size_limit'
             state.update(candidates=[], events=[], error='status_size_limit')
             if 'observations' in state:
                 state['observations']['recent'] = []
             payload = json.dumps(state, separators=(',', ':'), allow_nan=False).encode('utf-8')
         write_snapshot(os.path.join(self.runtime_dir, 'status.json'), payload)
+        self.record_support(rows, reason)
+        if stopped and self.audit is not None:
+            self.audit.flush()
 
     def fresh_review_due(self, now):
         """Use a delayed complete snapshot once, only after protection events drain."""
@@ -860,7 +956,11 @@ class Worker(threading.Thread):
                         self.firewall.sample_drops()
                         self.last_drop_sample = now
                     self.firewall.expire(now)
-                    self.publish(now)
+                    # Apply late vetoes before sharing. An undrained queue
+                    # must still withhold the proof, even on a busy uplink.
+                    if self.fast and self.fast.confirmed and not self.queue.empty():
+                        self.drain_observations()
+                    self.publish(self.clock())
                     self.last_status = now
                 now = self.clock()
                 self.sample_pending_anchors(now)
@@ -895,6 +995,7 @@ class Worker(threading.Thread):
                         self.evaluate(evaluated)
                     else:
                         self.evaluate(evaluated, fast_only=True)
+                self.refresh_inline(self.clock())
         except Exception as exc:
             self.error = str(exc)[:512]
         finally:

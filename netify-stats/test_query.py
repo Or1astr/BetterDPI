@@ -178,8 +178,8 @@ class QueryTest(unittest.TestCase):
         classifier = Classifier(RULES)
         cases = {
             '1.2.3.4': 'Unknown',
-            '001.2.3.4': 'domain:001.2.3.4',
-            '256.2.3.4': 'domain:256.2.3.4',
+            '001.2.3.4': 'Unknown',
+            '256.2.3.4': 'Unknown',
             '1.2.3.4.example': 'domain:1.2.3.4.example',
             '2001:db8::1': 'Unknown',
             '::ffff:192.0.2.1': 'Unknown',
@@ -191,7 +191,7 @@ class QueryTest(unittest.TestCase):
             self.assertEqual(classifier.classify('Unknown', host), expected)
             self.assertEqual(classifier.classify('netify.native', host), 'netify.native')
         classifier.classify('Unclassified', 'chatgpt.com')
-        self.assertEqual(classifier._classify_domain.cache_info().currsize, 4)
+        self.assertEqual(classifier._classify_domain.cache_info().currsize, 2)
         self.assertEqual(classifier._classify_domain.cache_info().hits, 1)
 
     def test_invalid_rule_document_preserves_native_fallback(self):
@@ -242,6 +242,28 @@ class QueryTest(unittest.TestCase):
                     self.assertEqual(app['source_type'], 'community' if app['id'].startswith('community:') else 'native')
                     self.assertIn('name_i18n', app)
                     self.assertIsInstance(app['source_names'], list)
+
+    def test_top_hosts_merge_across_labels_before_truncation_and_break_ties_by_name(self):
+        for migrate in (None, make_version_two, compact_schema):
+            with self.subTest(migrate=migrate), sqlite3.connect(':memory:') as db:
+                db.execute('''CREATE TABLE hourly (bucket INTEGER,mac TEXT,ip TEXT,
+                    application TEXT,protocol TEXT,host TEXT,upload INTEGER,download INTEGER,flows INTEGER)''')
+                # Insert in reverse lexical order, with a winner split across
+                # two raw labels, protocols and devices. Neither half ranks alone.
+                db.executemany('INSERT INTO hourly VALUES (?,?,?,?,?,?,?,?,?)',
+                    [(3600,'one','192.0.2.1','Unknown','TCP','192.0.2.%d'%i,100,0,1)
+                     for i in range(99,0,-1)] + [
+                    (3600,'one','192.0.2.1','Unknown','TCP','198.51.100.7',70,0,1),
+                    (7200,'two','192.0.2.2','Unclassified','tcp','198.51.100.7',50,0,1)])
+                db.commit()
+                if migrate:
+                    migrate(db)
+                result = aggregate(db,0,'',7200,Classifier(RULES),{},{},1,1,'total','desc',['protocol:tcp'])
+                row, = result['applications']
+                self.assertEqual([h['name'] for h in row['hosts']], [
+                    '198.51.100.7','192.0.2.1','192.0.2.10','192.0.2.11','192.0.2.12'])
+                self.assertEqual((row['hosts'][0]['upload'],row['hosts'][0]['flows']),(120,2))
+                self.assertEqual(row['upload'],10020)
 
     def test_v3_shared_hosts_keep_native_and_supplemental_groups_separate(self):
         with sqlite3.connect(':memory:') as db:

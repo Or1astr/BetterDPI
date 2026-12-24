@@ -40,6 +40,13 @@ def score(metrics, domain_hint=False, weights=None):
     return min(100, sum(reason['points'] for reason in reasons)), reasons
 
 
+def decision(settings, points, guards):
+    """A score can propose a block only in auto mode and without a veto."""
+    met = points >= settings['threshold']
+    eligible = settings['enabled'] and settings['mode'] == 'auto' and met and not guards
+    return dict(threshold_met=met, decision='block' if eligible else 'observe')
+
+
 def fast_score(weights, domain_hint=False, historical=False):
     """Only called after all independent kernel distribution gates pass.
 

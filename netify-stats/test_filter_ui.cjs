@@ -12,12 +12,13 @@ const app={id:'protocol:tls',name:'TLS / encrypted traffic',source_type:'protoco
 const data={...base(),device_choices:devices,applications:[app],app_count:1,interfaces:[{name:'eth0',download:100}],selected_interface:'eth0'};
 (async()=>{
  const queries=[],clock=timers();
- const ui=setup(data,{summary:(...args)=>{queries.push(args);return {...data,identification:args[7],search:args[8],application:args[9]};}}, {locale:'en',...clock});
+ const ui=setup(data,{summary:(...args)=>{queries.push(args);return {...data,search:args[7],application:args[8]};}}, {locale:'en',...clock});
  const {view,root}=ui;
  view.appPage=5;view.devicePage=3;view.expandedApps.add(app.id);
- view.identificationSelect.value='protocol';
- await view.identificationSelect.attrs.change();
- assert.deepEqual(queries.at(-1).slice(2),[1,1,'total','desc','[]','protocol','','','recent']);
+ assert.equal(root.querySelector('#ns-identification'),null);
+ view.searchInput.value='TLS';
+ await view.changeFilters(true);
+ assert.deepEqual(queries.at(-1).slice(2),[1,1,'total','desc','{"apps":[],"wan":false}','TLS','','range']);
  assert(root.querySelector('.ns-result-scope'));
  assert.equal(root.querySelector('.ns-history-selector'),null); // Interface bytes never masquerade as filtered application traffic.
  const input=view.searchInput;
@@ -26,19 +27,23 @@ const data={...base(),device_choices:devices,applications:[app],app_count:1,inte
  await view.refresh(); // Polling cannot bypass search debounce.
  assert.equal(queries.length,1);
  clock.fire();await view.refreshWorker;
- assert.equal(queries.at(-1)[8],'EXAMPLE.test');
+ assert.equal(queries.at(-1)[7],'EXAMPLE.test');
  assert.equal(view.searchInput,input);assert.equal(input.value,'EXAMPLE.test');
  assert(text(root.querySelector('.ns-result-scope')).includes("matching only a domain includes only that domain's records"));
  assert.equal(text(view.queryNotice),'');
  input.value=' x '.repeat(80);input.attrs.input();
  await input.attrs.keydown({key:'Enter',preventDefault(){}});
- assert.equal(clock.pending.size,0);assert.equal(queries.at(-1)[8].length,128);
+ assert.equal(clock.pending.size,0);assert.equal(queries.at(-1)[7].length,128);
  input.value='';await view.changeFilters();
+ const main=root.querySelector('.ns-app-main');
+ assert.equal(root.querySelector('.ns-focus-application'),null);
+ await main.attrs.click({currentTarget:main});
+ assert.deepEqual(JSON.parse(queries.at(-1)[6]).apps,[app.id]);
  await root.querySelector('.ns-focus-application').attrs.click();
- assert.equal(queries.at(-1)[9],app.id);
+ assert.equal(queries.at(-1)[8],app.id);
  assert(text(view.filterNotice).includes('Focused traffic: TLS'));
  await view.filterNotice.querySelector('button').attrs.click();
- assert.equal(queries.at(-1)[9],'');assert.equal(text(view.filterNotice),'');
+ assert.equal(queries.at(-1)[8],'');assert.equal(text(view.filterNotice),'');
  const beforeDeviceSearch=queries.length;
  for (const [search,mac] of [['phone','AA:01'],['aa:02','AA:02'],['DB8','AA:03']]) {
   view.deviceSearchInput.value=search;view.deviceSearchInput.attrs.input();
@@ -57,7 +62,7 @@ const data={...base(),device_choices:devices,applications:[app],app_count:1,inte
  racing.view.searchInput.value='latest';racing.view.searchInput.attrs.input();
  raceClock.fire();await tick();assert.equal(requests.length,1);
  pending[0].resolve({...data,search:'',total:{download:999}});await tick();
- assert.equal(requests.length,2);assert.equal(requests[1][8],'latest');
+ assert.equal(requests.length,2);assert.equal(requests[1][7],'latest');
  assert.equal(racing.view.currentData,original);
  assert(text(racing.view.queryNotice).includes('Previous results remain visible'));
  pending[1].resolve({...data,search:'latest',total:{download:42}});await worker;
@@ -68,7 +73,7 @@ const data={...base(),device_choices:devices,applications:[app],app_count:1,inte
  racing.view.searchInput.value='temporary';racing.view.searchInput.attrs.input();
  racing.view.searchInput.value='latest';racing.view.searchInput.attrs.input();raceClock.fire();
  pending[2].resolve({...data,search:'latest',total:{download:1}});await tick();
- assert.equal(requests.length,4);assert.equal(requests[3][8],'latest');
+ assert.equal(requests.length,4);assert.equal(requests[3][7],'latest');
  pending[3].resolve({...data,search:'latest',total:{download:43}});await repeated;
  assert.equal(racing.view.currentData.total.download,43);assert.equal(text(racing.view.queryNotice),'');
  const latest=racing.view.currentData;

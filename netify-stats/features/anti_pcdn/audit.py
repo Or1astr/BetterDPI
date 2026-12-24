@@ -17,7 +17,7 @@ IDENTITY_FIELDS = ('id', 'ct_id', 'group', 'mac', 'ip', 'peer', 'sport', 'dport'
 EVIDENCE_FIELDS = ('score', 'upload', 'download', 'birth', 'connection_upload_bytes', 'connection_download_bytes', 'observed_seconds',
                    'evidence_source', 'detection_path', 'required_upload_bytes', 'upload_observations',
                    'initial_upload_bytes', 'baseline_source', 'threshold_basis', 'anchor_lease',
-                   'continuation_refreshes', 'metrics', 'history_metrics')
+                   'continuation_refreshes', 'identity_gate_allowed', 'metrics', 'history_metrics')
 COHORT_FIELDS = ('serving_peers', 'peers', 'upload', 'download', 'upload_minutes',
                  'distributed_upload', 'networks', 'active_observations', 'supporting_peers', 'socket_witnesses')
 
@@ -53,13 +53,17 @@ class AutoJournal:
         self.pending = deque()
         self.pending_bytes = 0
         self.seen = OrderedDict()
-        self.written = self.dropped = 0
+        self.written = self.dropped = self.deferred_dropped = 0
         self.error = ''
+
+    def _drop(self, kind):
+        self.dropped += 1
+        self.deferred_dropped += int(kind == 'deferred')
+        return False
 
     def record(self, kind, wall, row, **fields):
         if kind == 'deferred' and (self.pending_bytes >= MAX_PENDING_BYTES // 2 or len(self.pending) >= MAX_PENDING // 2):
-            self.dropped += 1
-            return False
+            return self._drop(kind)
         record = {key: row[key] for key in IDENTITY_FIELDS if key in row}
         record.update(schema=1, session=self.session, timestamp=round(wall, 3), kind=kind, **fields)
         if 'chain' in row:
@@ -68,12 +72,10 @@ class AutoJournal:
             line = json_line(record)
         except (ValueError, TypeError) as exc:
             self.error = str(exc)[:200]
-            self.dropped += 1
-            return False
+            return self._drop(kind)
         if (len(line) > MAX_RECORD_BYTES or self.pending_bytes + len(line) > MAX_PENDING_BYTES
                 or len(self.pending) >= MAX_PENDING):
-            self.dropped += 1
-            return False
+            return self._drop(kind)
         self.pending.append(line)
         self.pending_bytes += len(line)
         return True
@@ -110,5 +112,6 @@ class AutoJournal:
 
     def status(self):
         return dict(path=self.path, session=self.session, written=self.written, dropped=self.dropped,
+                    deferred_dropped=self.deferred_dropped, action_dropped=self.dropped-self.deferred_dropped,
                     pending=len(self.pending), pending_bytes=self.pending_bytes, error=self.error,
                     max_file_bytes=2 * MAX_FILE_BYTES, max_pending_bytes=MAX_PENDING_BYTES)

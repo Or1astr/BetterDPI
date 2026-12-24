@@ -5,7 +5,7 @@ import os
 
 from .audit import append_journal, json_line
 from .scoring import FANOUT_WATCH_PEERS, SCORING_REVISION, PROTECTED_GUARDS
-from .fast import CONTINUING_PATH, OPEN_TOTAL, extended_gate
+from .fast import CONTINUING_PATH, EARLY_PATH, HANDOFF_PATH, LIVE_PATH, OPEN_TOTAL
 from . import wave
 from .history import MIN_LIVE_GROWTH
 
@@ -64,7 +64,7 @@ class ObservationJournal:
             guards = list(row.get('guards', []))
             if PROTECTED_GUARDS.intersection(guards):
                 continue
-            conditional = ((extended_gate(row) or row.get('detection_path') == wave.PATH)
+            conditional = (row.get('detection_path') in (EARLY_PATH, HANDOFF_PATH, LIVE_PATH, wave.PATH)
                            and row.get('evidence_source') == 'conntrack_fast')
             uploading = material(row)
             if not conditional and not uploading and row.get('metrics', {}).get('peers', 0) < FANOUT_WATCH_PEERS:

@@ -26,6 +26,10 @@ RECENT_PEER_UPLOAD = 64 * KIB
 MIN_LIVE_GROWTH = 4 * KIB
 RECEIVER_FRESH_SECONDS = 15
 MAX_WITNESS_NETWORKS = 8
+MIN_NETWORKS = 4
+MIN_DISTRIBUTED_UPLOAD = MIB
+MAX_NETWORK_SHARE = 384 * KIB
+DISTRIBUTION_RATIO = 8
 
 
 @lru_cache(maxsize=1024)
@@ -43,6 +47,29 @@ def receiver_network(identity):
 
 def serving_peer(upload, download):
     return upload >= MIN_PEER_UPLOAD and upload >= 4 * max(download, 1)
+
+
+def distribution_sample(receivers):
+    """Select one sustained receiver per network for both short-window paths."""
+    networks = {}
+    for addr, (up, down, ticks, _) in receivers.items():
+        if up < MIN_PEER_UPLOAD or up < DISTRIBUTION_RATIO * max(1, down) or not ticks:
+            continue
+        network = receiver_network(addr)
+        if network not in networks or up > receivers[networks[network]][0]:
+            networks[network] = addr
+    if len(networks) < MIN_NETWORKS:
+        return None
+    distributed = sum(min(receivers[addr][0], MAX_NETWORK_SHARE) for addr in networks.values())
+    if distributed < MIN_DISTRIBUTED_UPLOAD:
+        return None
+    ticks, ports = set(), set()
+    for addr in networks.values():
+        ticks.update(receivers[addr][2])
+        ports.update(receivers[addr][3])
+    if len(ports) >= 3 and len(ticks) >= 3:
+        return networks, distributed, ticks
+    return None
 
 
 class DistributionHistory:

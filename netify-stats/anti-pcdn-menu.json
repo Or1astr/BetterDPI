@@ -1,8 +1,26 @@
 {
-  "admin/status/anti-pcdn": {
+  "admin/status/betterdpi/anti-pcdn": {
     "title": "Anti-PCDN",
-    "order": 36,
-    "action": { "type": "view", "path": "status/anti-pcdn" },
-    "depends": { "acl": [ "luci-app-betterdpi-anti-pcdn" ] }
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "status/anti-pcdn"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-betterdpi-anti-pcdn"
+      ]
+    }
+  },
+  "admin/status/anti-pcdn": {
+    "action": {
+      "type": "alias",
+      "path": "admin/status/betterdpi/anti-pcdn"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-betterdpi-anti-pcdn"
+      ]
+    }
   }
 }

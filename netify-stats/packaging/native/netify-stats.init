@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=96
+STOP=10
+
+# The package hook below starts the service once after checking settings.
+if [ -z "${IPKG_INSTROOT:-}" ] && { [ "${pkgname:-}" = luci-app-netify-stats ] || [ -n "${PKG_UPGRADE:-}" ]; }; then
+    case "${action:-}" in enable|start) exit 0 ;; esac
+fi
+
+start_service() {
+    local rc=0
+    /usr/sbin/betterdpid prerequisites || rc=$?
+    case "$rc" in 0) ;; 3|4) return 0 ;; *) return 1 ;; esac
+    procd_open_instance
+    procd_set_param command /usr/sbin/betterdpid daemon
+    procd_set_param respawn 3600 5 0
+    procd_set_param term_timeout 15
+    procd_set_param limits nofile="8192 8192"
+    procd_set_param stdout 0
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_reload_trigger netifyd
+}
+
+service_stopped() {
+    local left=15
+    while service_running; do
+        [ "$left" -gt 0 ] || return 1
+        sleep 1
+        left=$((left - 1))
+    done
+    return 0
+}

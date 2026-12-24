@@ -284,11 +284,89 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(all(r['connection_upload_bytes'] == 350000 for r in entries))
         self.assertEqual(os.stat(self.worker.audit.path).st_mode & 0o777, 0o600)
 
+    def support_worker(self):
+        from anti_pcdn.fast import FastObserver
+        w = self.worker
+        w.applied_generation = w.generation[0]
+        w.fast = FastObserver(w.settings, clock=w.clock, wall=w.wall)
+        w.fast.last_success = self.now
+        w.execution_readiness = dict(supported=True, scope='direct_wan')
+        nets = {('11.%d.0.0/24'%i, '11.%d.0.1'%i) for i in range(3)}
+        proof = dict(lease='real', observed=self.now-1, expires=self.now+59,
+                     generation=w.fast.generation, proto=17, witnesses=nets,
+                     scope='fixture', receivers={peer for _,peer in nets},
+                     initial_receivers={peer for _,peer in nets}|{'11.4.0.1'})
+        w.fast.confirmed['a'*24] = proof
+        return w,proof
+
+    def handoff_snapshot(self):
+        with open(os.path.join(self.directory.name,'status.json')) as f:
+            return json.load(f).get('inline_support',{}).get('rows',[])
+
+    def test_republish_after_transient_backlog_without_new_poll_or_ttl_increase(self):
+        w, proof = self.support_worker()
+        w.submit(self.event())
+        w.publish(self.now)
+        self.assertEqual(self.handoff_snapshot(),[])
+        w.refresh_inline(self.now)
+        self.assertEqual(self.handoff_snapshot(),[])
+        self.assertTrue(w.drain_observations())
+        self.now += 0.1
+        w.refresh_inline(self.now)
+        rows = self.handoff_snapshot()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0][:2],['a'*24,int(proof['observed']*1000)])
+        self.assertLessEqual(rows[0][2],int((self.now+4.5)*1000))
+        self.assertEqual(w.last_status,0)
+        self.now += 0.6
+        w.refresh_inline(self.now)
+        self.assertEqual(self.handoff_snapshot(),rows)
+        proof['revoked'] = True
+        self.now += 0.5
+        w.refresh_inline(self.now)
+        self.assertEqual(self.handoff_snapshot(),[])
+        w.audit.flush()
+        with open(w.audit.path) as f:
+            events=[json.loads(l)['kind'] for l in f]
+        self.assertEqual(events,['support_published','support_withdrawn'])
+
+    def test_inline_retry_never_grants_on_stale_or_protected_state(self):
+        w, proof = self.support_worker()
+        w.publish(self.now)
+        self.assertTrue(self.handoff_snapshot())
+        self.now += 2
+        w.refresh_inline(self.now)
+        self.assertEqual(self.handoff_snapshot(),[])
+        for attribute,value in (('error','failed'), ('connected',False), ('cleanup_ready',False),
+                                ('applied_generation',-1), ('execution_readiness',{'supported':False})):
+            with self.subTest(attribute=attribute),patch.object(w,attribute,value):
+                self.now += 1
+                w.fast.last_success = self.now
+                w.refresh_inline(self.now)
+                self.assertEqual(self.handoff_snapshot(),[])
+        w.fast.confirmed.clear()
+        w.refresh_inline(self.now+0.5)
+        self.assertFalse(self.handoff_snapshot())
+
+    def test_verified_installs_and_independent_first_drop_counters(self):
+        lease = self.row()
+        self.worker.kernel_event('lease_installed', 1, lease)
+        self.assertEqual(self.worker.counters['verified_leases'],1)
+        self.assertEqual(self.worker.counters['upload_hit_leases'],0)
+        with patch.object(self.worker.audit,'record',return_value=False):
+            self.worker.kernel_event('first_drop', 2, lease, direction='upload')
+        self.assertEqual(self.worker.counters['upload_hit_leases'],0)
+        self.worker.kernel_event('first_drop', 3, lease, direction='upload')
+        self.assertEqual(self.worker.counters['upload_hit_leases'],1)
+        self.assertEqual(self.worker.counters['download_hit_leases'],0)
+
     def test_auto_audit_caps_buffer_reserves_lifecycle_space_and_rotates(self):
         journal = AutoJournal(self.directory.name)
         for n in range(500):
             journal.record('deferred', 1, self.row(n), detail='d' * 400)
         self.assertGreater(journal.dropped, 0)
+        self.assertEqual(journal.status()['deferred_dropped'], journal.dropped)
+        self.assertEqual(journal.status()['action_dropped'],0)
         self.assertTrue(journal.record('first_drop', 2, self.row(), direction='upload'))
         self.assertLessEqual(journal.pending_bytes, MAX_PENDING_BYTES)
         with patch('anti_pcdn.audit.MAX_FILE_BYTES', MAX_PENDING_BYTES):
@@ -334,9 +412,39 @@ class RuntimeTest(unittest.TestCase):
         self.worker.evaluate(self.now)
         self.assertEqual(len(self.firewall.calls), MAX_CONDITIONAL_ACTIONS + 1)
 
+    def test_short_gates_reserve_capacity_and_keep_supporting_tuples_out_of_status(self):
+        from anti_pcdn.firewall import MAX_DEVICE_LEASES
+        self.worker.applied_generation = self.worker.generation[0]
+        for n in range(MAX_DEVICE_LEASES // 2):
+            lease = self.row(n + 10, fixed_growth_gate=(n % 2 == 0), identity_growth_gate=(n % 2 == 1),
+                             expires=self.now + 5)
+            self.firewall.leases[lease['id']] = lease
+        self.engine.rows = [self.row(detection_path='early_distribution', _support=[('private',)],
+                                     _resume_until=12345, metrics={'networks': 3})]
+        self.worker.evaluate(self.now)
+        self.assertFalse(self.firewall.calls)
+        self.worker.publish(self.now)
+        with open(os.path.join(self.directory.name, 'status.json')) as status:
+            row, = json.load(status)['candidates']
+        self.assertEqual(row['metrics']['networks'], 3)
+        self.assertFalse({'_support', '_resume_until'}.intersection(row))
+        self.assertIn('_support', self.worker.rows[0])
+
+    def test_waiting_for_upload_growth_is_not_an_identity_delay(self):
+        self.firewall.pending = True
+        self.firewall.install_outcome = 'awaiting_upload_growth'
+        self.engine.rows = [self.row(1)]
+        self.worker.evaluate(self.now)
+        self.assertEqual(self.worker.counters['identity_wait'], 0)
+        self.assertEqual(self.worker.counters['evidence_deferred'], 1)
+        self.firewall.install_outcome = 'identity_wait'
+        self.now += 2
+        self.worker.evaluate(self.now)
+        self.assertEqual(self.worker.counters['identity_wait'], 1)
+
     def test_rescore_after_a_queue_race_does_not_reuse_a_proposal(self):
         from types import SimpleNamespace
-        self.worker.fast = SimpleNamespace(last_success=self.now, confirmed={},
+        self.worker.fast = SimpleNamespace(last_success=self.now, confirmed={}, resume_hints={},
                                           candidates=lambda *args, **kwargs: [])
         self.worker.applied_generation = 0
         self.engine.rows = [self.row(1, threshold_met=True, upload=65536, evidence_source='conntrack_fast')]
@@ -377,6 +485,20 @@ class RuntimeTest(unittest.TestCase):
         self.now += 10
         self.worker.evaluate(self.now)
         self.assertEqual(self.firewall.leases[self.row()['id']]['expires'], expiry)
+
+    def test_natural_connection_turnover_is_not_counted_as_a_firewall_error(self):
+        self.engine.rows = [self.row(n) for n in range(4)]
+        outcomes = iter(('connection_ended','connection_replaced','candidate_stale','direct_wan_unverified'))
+        def refused(row, seconds, now):
+            self.firewall.install_outcome = next(outcomes)
+            self.firewall.error = 'not installable'
+        self.firewall.install = refused
+        self.worker.evaluate(self.now)
+        counters = self.worker.counters
+        self.assertEqual(counters['actions_deferred'],4)
+        for key in ('connection_ended','connection_replaced','candidate_stale','direct_wan_unverified','action_errors'):
+            self.assertEqual(counters[key],1)
+        self.assertFalse(self.firewall.leases or self.engine.suppressed)
 
     def test_failed_front_candidates_do_not_starve_later_connections(self):
         self.engine.rows = [self.row(number) for number in range(6)]

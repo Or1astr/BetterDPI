@@ -1,7 +1,7 @@
-# Netify Stats UI translations. Project licensing remains pending.
+# BetterDPI LuCI translations.
 msgid ""
 msgstr ""
-"Project-Id-Version: netify-stats 0.2.8-dev\n"
+"Project-Id-Version: BetterDPI\n"
 "PO-Revision-Date: 2026-09-26 00:00+0000\n"
 "Last-Translator: Netify Stats contributors\n"
 "Language-Team: zh_Hant\n"
@@ -131,9 +131,6 @@ msgstr "介面曾重設，重設期間無法完整計量。"
 msgid "No records for this interface"
 msgstr "此介面暫無記錄"
 
-msgid "Select an interface to measure"
-msgstr "請選擇統計介面"
-
 msgid "Device traffic trend"
 msgstr "裝置流量趨勢"
 
@@ -185,26 +182,8 @@ msgstr "全部裝置"
 msgid "Report period"
 msgstr "統計時段"
 
-msgid "All retained records"
-msgstr "全部保留紀錄"
-
-msgid "%s hours"
-msgstr "%s 小時"
-
-msgid "Totals and rankings"
-msgstr "總量與排行"
-
 msgid "Includes the current partial hour."
 msgstr "含尚未結束的本小時"
-
-msgid "All retained details"
-msgstr "全部保留明細"
-
-msgid "Follow report · %s"
-msgstr "跟隨統計時段 · %s"
-
-msgid "Last 60 minutes · chart only"
-msgstr "最近 60 分鐘 · 僅曲線"
 
 msgid "Per minute"
 msgstr "每分鐘"
@@ -215,26 +194,11 @@ msgstr "每小時"
 msgid "Every %s hours"
 msgstr "每 %s 小時"
 
-msgid "These filters only support hourly data. The chart follows the report period."
-msgstr "目前的篩選僅有小時資料，曲線跟隨統計時段。"
-
-msgid "Chart period"
-msgstr "曲線時段"
-
-msgid "All"
-msgstr "全部"
-
-msgid "Last 1 hour"
-msgstr "最近1小時"
-
-msgid "Last 5 hours"
-msgstr "最近5小時"
-
 msgid "Last 24 hours"
-msgstr "最近24小時"
+msgstr "24 小時"
 
 msgid "Last 7 days"
-msgstr "最近7天"
+msgstr "7 天"
 
 msgid "Device"
 msgstr "裝置"
@@ -275,23 +239,38 @@ msgstr "記錄容量上限 MiB"
 msgid "Enter 0 (unlimited) or an integer from 4 to 4096 MiB."
 msgstr "請輸入 0（不限）或 4–4096 MiB 的整數。"
 
-msgid "When the storage limit is reached, the oldest hours of statistics will be deleted first. Save this setting?"
-msgstr "達到容量上限時，將按最早小時優先刪除統計記錄。儲存此設定？"
-
 msgid "The server did not confirm the saved value. Refresh and try again."
 msgstr "伺服器未確認儲存值，請重新整理後重試"
 
 msgid "Saved. The collector will apply the setting automatically."
 msgstr "已儲存；收集器會自動套用。"
 
+msgid "Clear traffic history"
+msgstr "清空歷史記錄"
+
+msgid "Clear traffic history for all devices and all time periods on this router? This permanently removes traffic details, totals and charts, including WAN and tunnel statistics. Settings and Anti-PCDN records are kept."
+msgstr "確定清空本路由器所有裝置、所有時段的流量歷史嗎？流量明細、累計統計和曲線（含 WAN 和隧道統計）將永久刪除。設定和 Anti-PCDN 防護記錄會保留。"
+
+msgid "Clearing traffic history…"
+msgstr "正在清空歷史記錄…"
+
+msgid "Traffic history cleared."
+msgstr "已清空流量歷史。"
+
+msgid "History reset was not confirmed. Refresh and try again."
+msgstr "未收到清空確認，請重新整理頁面核對。"
+
+msgid "Traffic history is busy. Refresh and try again."
+msgstr "流量記錄正在使用，請稍後重試。"
+
+msgid "Could not confirm clearing history. %s"
+msgstr "無法確認清空結果。%s"
+
 msgid "Save storage setting"
 msgstr "儲存容量設定"
 
 msgid "Storage settings"
 msgstr "儲存設定"
-
-msgid "0 means unlimited. At the limit, the oldest hours are removed first. Writes may temporarily exceed the limit. Records stay in memory and are cleared on reboot; the capacity setting is kept."
-msgstr "0 為不限；達到上限按最早小時淘汰。寫入時可能短暫超出。記錄仍在記憶體，重新啟動後清空；容量設定會保留。"
 
 msgid "Capacity must be 0 (unlimited) or an integer from 4 to 4096 MiB"
 msgstr "容量必須為 0（不限）或 4–4096 MiB 的整數"
@@ -459,9 +438,6 @@ msgstr "此時間範圍內沒有介面記錄"
 msgid "Settings are invalid. Historical data is still available. %s"
 msgstr "設定無效，仍可查看歷史資料。%s"
 
-msgid "Some records are ahead of the system clock. All history includes them; recent time ranges exclude future hours."
-msgstr "部分記錄時間晚於系統時間。「全部」包含這些記錄，最近時段查詢會排除未來小時。"
-
 msgid "A connection active in multiple hours is counted once per hour."
 msgstr "同一連線跨多個小時活躍時，每小時各計一次。"
 
@@ -498,10 +474,6 @@ msgstr "TCP"
 msgid "UDP"
 msgstr "UDP"
 
-#, c-format
-msgid "%s (application unidentified)"
-msgstr "%s（應用程式未識別）"
-
 msgid "Protocol only"
 msgstr "僅識別協定"
 
@@ -512,33 +484,11 @@ msgstr "僅識別出協定，尚未識別具體應用程式。"
 msgid "Observed protocol: %s"
 msgstr "觀測到的協定：%s"
 
-msgid "Application identified"
-msgstr "已識別應用程式"
-
-msgid "Traffic identification"
-msgstr "流量識別情況"
-
-msgid "Download + upload for the selected time range and devices."
-msgstr "目前時間與裝置篩選範圍內的下載與上傳流量。"
-
-#, c-format
-msgid "%s · %s%% of traffic"
-msgstr "%s · 占流量 %s%%"
-
-msgid "The identification breakdown is unavailable."
-msgstr "暫無流量識別分布資料。"
-
-msgid "%s (infrastructure; application unidentified)"
-msgstr "%s（基礎設施；應用未識別）"
-
 msgid "Shared infrastructure"
 msgstr "共用基礎設施"
 
 msgid "The domain identifies a shared hosting or CDN provider, not a specific application."
 msgstr "此網域屬於共用託管或 CDN 服務商，無法據此確定具體應用。"
-
-msgid "Domain or infrastructure only"
-msgstr "僅網域或基礎設施"
 
 msgid "Collection status unavailable"
 msgstr "無法確認擷取狀態"
@@ -660,20 +610,11 @@ msgstr "尋找裝置"
 msgid "Name, MAC or IP address"
 msgstr "名稱、MAC 或 IP 位址"
 
-msgid "Identification level"
-msgstr "識別層級"
-
-msgid "All identification levels"
-msgstr "全部識別層級"
-
 msgid "Find application or domain"
 msgstr "搜尋應用程式或網域"
 
 msgid "Collection is still running"
 msgstr "擷取仍在執行"
-
-msgid "Download + upload for the selected time range, devices and traffic filters."
-msgstr "目前時間範圍、裝置及流量篩選下的下載與上傳合計。"
 
 msgid "Results follow the selected filters. Matching an application name includes its traffic; matching only a domain includes only that domain's records."
 msgstr "結果依目前篩選顯示。命中應用程式名稱會納入該應用程式的流量；僅命中網域時只計入對應網域記錄。"
@@ -858,9 +799,6 @@ msgstr "路由器本機"
 msgid "Router origin, process unknown"
 msgstr "路由器發起，處理程序未確認"
 
-msgid "Router process"
-msgstr "路由器程序"
-
 msgid "Ownership unconfirmed"
 msgstr "暫時無法歸屬"
 
@@ -896,9 +834,6 @@ msgstr "WAN 歸屬查詢不完整：%s"
 
 msgid "This collection session: %s duplicate events rejected; %s counter regressions; %s overlapping events rejected; %s events without cumulative counters omitted; %s bytes missing between cumulative reports."
 msgstr "本次採集工作階段：已拒絕 %s 個重複事件；%s 次累計計數倒退；已拒絕 %s 個重疊事件；略過 %s 個缺少累計計數的事件；累計報告之間有 %s 位元組缺失。"
-
-msgid "Tracking capacity was reached. Some metadata or duplicate guards were evicted; attribution and replay coverage may be incomplete."
-msgstr "追蹤容量已達上限，部分中繼資料或重複保護記錄已淘汰，歸屬和重播檢查可能不完整。"
 
 msgid "Observed local-side sent: %s; remote-side sent: %s."
 msgstr "觀測到本地端傳送：%s；對端傳送：%s。"
@@ -1174,9 +1109,6 @@ msgstr "評分門檻（1–100）"
 msgid "Scored connections"
 msgstr "連線評分"
 
-msgid "Scoring:"
-msgstr "評分："
-
 msgid "Settings saved. The running collector will apply them shortly; paused traffic analysis stays paused."
 msgstr "設定已儲存，執行中的採集器將稍後套用；已暫停的流量分析仍保持暫停。"
 
@@ -1441,9 +1373,6 @@ msgstr "多個以上傳為主的對端"
 msgid "Repeated upload progress"
 msgstr "連續上傳進展"
 
-msgid "Fast distribution detection checks new connection bytes every second. It can qualify after 2 MiB across at least 8 upload-dominant peers, without waiting for a full window."
-msgstr "快速分發偵測每秒檢查連線新增位元組：至少 8 個以上傳為主的對端、合計達到 2 MiB 後即可滿足流量條件，無需等待完整視窗。"
-
 msgid "Fast detection unavailable:"
 msgstr "快速偵測不可用："
 
@@ -1468,11 +1397,11 @@ msgstr "輪換對端的上傳分發"
 msgid "Repeated cross-port distribution"
 msgstr "持續跨連接埠分發"
 
-msgid "Fast detection combines ports and checks new bytes every second. Bursts need 8 uploading peers; rotating uploads need 4 peers across 3 networks and 2 MiB of distributed evidence. A 30-minute lookback does not require waiting 30 minutes."
-msgstr "快速識別每秒檢查新增流量，並跨連接埠彙總。突發分發需 8 個上傳對端；輪換分發需涵蓋 3 個網段的 4 個對端及 2 MiB 分發證據。回看 30 分鐘不代表必須等待 30 分鐘。"
+msgid "Uploads are checked across ports every second. Heavy uploads to three separate networks can trigger a connection check. A 30-minute lookback does not require waiting 30 minutes."
+msgstr "每秒跨連接埠核對新增流量。向三個不同網段持續大量上傳時，即可逐條核驗連線。30 分鐘是回看範圍，符合條件就會處理。"
 
-msgid "Only uploads can be blocked. Sustained uploads to four independent networks can prepare a rule for a new peer. It takes effect only after further upload growth. VPNs, proxies, recognized calls and allowed traffic stay exempt."
-msgstr "僅攔截上行流量。持續向四個獨立網段上傳後，系統可為新對端預設條件規則，只有繼續上傳並達到條件才會丟棄封包。VPN、代理、已識別的通話和放行名單內的流量繼續放行。"
+msgid "Only uploads can be blocked. A conditional rule takes effect only if that connection keeps uploading. VPNs, proxies, recognized calls and allowed traffic stay exempt."
+msgstr "僅攔截上行。條件規則在對應連線繼續上傳並達到要求後才生效。VPN、代理、已識別的通話和放行名單內的流量繼續放行。"
 
 msgid "Conditional upload rule simulated only"
 msgstr "僅模擬上行條件規則，未執行"
@@ -1509,6 +1438,12 @@ msgstr "首次丟包後此處放行"
 
 msgid "Timing uncertain"
 msgstr "無法確定先後順序"
+
+msgid "Packets already removed from the queue"
+msgstr "核心已提前移出佇列的封包"
+
+msgid "Unconfirmed drops among them"
+msgstr "其中無法確認丟棄的封包"
 
 msgid "Session totals cover matched groups only. Later firewall rules may still drop packets. Use WAN records to check actual egress."
 msgstr "本次執行只統計已匹配的群組。後續防火牆規則仍可能丟包，實際外發量請查 WAN 紀錄。"
@@ -1605,3 +1540,111 @@ msgstr "裝置歸屬不完整"
 
 msgid "%s min"
 msgstr "%s 分鐘"
+
+msgid "BetterDPI"
+msgstr "BetterDPI"
+
+msgid "RTP / RTCP"
+msgstr "RTP / RTCP 即時影音"
+
+msgid "RTSP / RTMP"
+msgstr "RTSP / RTMP 串流媒體"
+
+msgid "ICMP / ICMPv6"
+msgstr "ICMP / ICMPv6 網路控制"
+
+msgid "MQTT"
+msgstr "MQTT 訊息傳輸"
+
+msgid "SIP"
+msgstr "SIP 通話信令"
+
+msgid "DTLS"
+msgstr "DTLS 資料包加密"
+
+msgid "HTTP proxy / SOCKS"
+msgstr "HTTP 代理 / SOCKS"
+
+msgid "Apple Push"
+msgstr "Apple 推播通知"
+
+msgid "QQ protocol"
+msgstr "QQ 協定"
+
+msgid "Xiaomi protocol"
+msgstr "小米協定"
+
+msgid "Skype / Teams"
+msgstr "Skype / Teams 通訊"
+
+msgid "RDP / VNC"
+msgstr "RDP / VNC 遠端桌面"
+
+msgid "XMPP"
+msgstr "XMPP 訊息傳輸"
+
+msgid "DHCP"
+msgstr "DHCP 位址分配"
+
+msgid "NTP"
+msgstr "NTP 時間同步"
+
+msgid "CoAP"
+msgstr "CoAP 裝置通訊"
+
+msgid "WebRTC"
+msgstr "WebRTC 即時通訊"
+
+msgid "Service attribution"
+msgstr "服務歸屬"
+
+msgid "Organization only"
+msgstr "僅識別廠商"
+
+msgid "Netify supplied a matching label."
+msgstr "Netify 提供了相應的識別標籤。"
+
+msgid "The domain identifies an organization. The specific application remains unknown."
+msgstr "網域只能確定所屬廠商，具體應用程式仍未知。"
+
+msgid "Future records are excluded from this period."
+msgstr "已排除時間晚於系統時鐘的紀錄。"
+
+msgid "In progress"
+msgstr "採集中"
+
+msgid "Awaiting the first sample"
+msgstr "等候首次取樣"
+
+msgid "Device totals may omit some traffic"
+msgstr "部分流量未能確認歸屬，裝置總計可能偏低"
+
+msgid "Uncertain attribution for %d devices"
+msgstr "%d 台裝置有歸屬疑點"
+
+msgid "Verified connection rules"
+msgstr "已核驗規則"
+
+msgid "Rules with an upload drop"
+msgstr "上行命中規則"
+
+msgid "Rules with a download drop"
+msgstr "下行命中規則"
+
+msgid "Direct WAN checks declined"
+msgstr "直連出口未確認"
+
+msgid "Connection ended before installation"
+msgstr "安裝前連線已結束"
+
+msgid "Connection replaced before installation"
+msgstr "安裝前連線已更換"
+
+msgid "Expired candidates"
+msgstr "候選已逾期"
+
+msgid "Execution errors"
+msgstr "執行錯誤"
+
+msgid "Some enforcement events could not be recorded."
+msgstr "部分規則執行事件未能記錄。"

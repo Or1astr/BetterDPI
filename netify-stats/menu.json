@@ -1,13 +1,34 @@
 {
-  "admin/status/netify-stats": {
-    "title": "DPI Traffic Analysis",
+  "admin/status/betterdpi": {
+    "title": "BetterDPI",
     "order": 35,
+    "action": {
+      "type": "firstchild",
+      "preferred": "traffic"
+    }
+  },
+  "admin/status/betterdpi/traffic": {
+    "title": "Traffic analysis",
+    "order": 10,
     "action": {
       "type": "view",
       "path": "status/netify-stats"
     },
     "depends": {
-      "acl": [ "luci-app-netify-stats" ]
+      "acl": [
+        "luci-app-netify-stats"
+      ]
+    }
+  },
+  "admin/status/netify-stats": {
+    "action": {
+      "type": "alias",
+      "path": "admin/status/betterdpi/traffic"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-netify-stats"
+      ]
     }
   }
 }

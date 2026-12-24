@@ -17,28 +17,18 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  check:
     # Merging a same-repository release/Vx.y.z PR explicitly requests that version.
     if: github.event_name != 'pull_request' || (github.event.pull_request.merged && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'release/V'))
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - openwrt: '24.10.8'
-            series: '24.10'
-            sdk: openwrt-sdk-24.10.8-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
-            sha256: ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21
-            extension: ipk
-          - openwrt: '25.12.5'
-            series: '25.12'
-            sdk: openwrt-sdk-25.12.5-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-            sha256: 0c8df0151a1e88feb7c03d694d61f6a18d51872815b7c811d76e2b77504d5e9c
-            extension: apk
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+      - name: Install native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsqlite3-dev libssl-dev zlib1g-dev
       - name: Check source and regressions
         env:
           PUBLISH_VERSION: ${{ inputs.publish_version }}
@@ -63,15 +53,70 @@ jobs:
           fi
           python3 -m unittest discover -s netify-stats -p 'test_*.py'
           python3 netify-stats/reproduce_late_original.py
+          python3 netify-stats/native/check.py
           for test in netify-stats/test_*_ui.cjs netify-stats/test_logic.cjs; do
             node "$test"
           done
+
+  package:
+    needs: check
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openwrt: '24.10.8'
+            series: '24.10'
+            target: x86/64
+            arch: x86_64
+            sdk: openwrt-sdk-24.10.8-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            sha256: ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21
+            extension: ipk
+          - openwrt: '24.10.8'
+            series: '24.10'
+            target: armsr/armv8
+            arch: aarch64_generic
+            sdk: openwrt-sdk-24.10.8-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            sha256: 5f430f5b30c9ea6dc472710356c139abf916b7ebd5de14e108e9cc204f40a2a4
+            extension: ipk
+          - openwrt: '24.10.8'
+            series: '24.10'
+            target: mediatek/filogic
+            arch: aarch64_cortex-a53
+            sdk: openwrt-sdk-24.10.8-mediatek-filogic_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            sha256: d9fd074f281823a3023e8f6a73aaac598018c898ec9ac4d1c507b596930d7482
+            extension: ipk
+          - openwrt: '25.12.5'
+            series: '25.12'
+            target: x86/64
+            arch: x86_64
+            sdk: openwrt-sdk-25.12.5-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sha256: 0c8df0151a1e88feb7c03d694d61f6a18d51872815b7c811d76e2b77504d5e9c
+            extension: apk
+          - openwrt: '25.12.5'
+            series: '25.12'
+            target: armsr/armv8
+            arch: aarch64_generic
+            sdk: openwrt-sdk-25.12.5-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sha256: 1b0316604a3e820b2b008a1baff3f9dac6716af942bef800930e58c7de98c98b
+            extension: apk
+          - openwrt: '25.12.5'
+            series: '25.12'
+            target: mediatek/filogic
+            arch: aarch64_cortex-a53
+            sdk: openwrt-sdk-25.12.5-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sha256: ff4a38a397caa2cfe1c39e18f84ddede14878221b3593c3f2c4cfe24e3ec4c25
+            extension: apk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
       - name: Download verified OpenWrt SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd
+          sudo apt-get install -y zstd build-essential gawk gettext libncurses-dev libssl-dev python3-setuptools rsync unzip
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/${{ matrix.sdk }}" \
-            "https://downloads.openwrt.org/releases/${{ matrix.openwrt }}/targets/x86/64/${{ matrix.sdk }}"
+            "https://downloads.openwrt.org/releases/${{ matrix.openwrt }}/targets/${{ matrix.target }}/${{ matrix.sdk }}"
           echo '${{ matrix.sha256 }}  '"$RUNNER_TEMP/${{ matrix.sdk }}" | sha256sum --check
           mkdir -p "$RUNNER_TEMP/sdk"
           tar -I zstd -xf "$RUNNER_TEMP/${{ matrix.sdk }}" -C "$RUNNER_TEMP/sdk"
@@ -88,20 +133,22 @@ jobs:
           done < netify-stats/packaging/source-files.txt
           cd "$sdk_dir"
           ./scripts/feeds update -a
-          ./scripts/feeds install luci-base netifyd
+          ./scripts/feeds install luci-base netifyd libsqlite3 curl
           make defconfig
-          # Runtime dependencies remain in APK/IPK metadata and are installed
-          # from the target router's feeds; they need not be rebuilt here.
-          make package/luci-app-netify-stats/compile NO_DEPS=1 V=s -j2
-          package=$(find bin/packages -type f -name 'luci-app-netify-stats*.${{ matrix.extension }}' -print -quit)
-          test -n "$package"
+          grep -Fx 'CONFIG_TARGET_ARCH_PACKAGES="${{ matrix.arch }}"' .config
+          # The native linker needs target SQLite, zlib and OpenSSL in staging_dir.
+          make package/luci-app-netify-stats/compile V=s -j2
+          mapfile -t packages < <(find 'bin/packages/${{ matrix.arch }}' -type f \
+            -name 'luci-app-netify-stats[-_][0-9]*.${{ matrix.extension }}')
+          test "${#packages[@]}" -eq 1
+          package=${packages[0]}
           package_version=$(sed -n 's/^PKG_VERSION:=//p' "$GITHUB_WORKSPACE/netify-stats/Makefile")
           mkdir -p "$GITHUB_WORKSPACE/release"
-          cp "$package" "$GITHUB_WORKSPACE/release/BetterDPI-$package_version-openwrt-${{ matrix.openwrt }}-all.${{ matrix.extension }}"
-          cp "$package" "$GITHUB_WORKSPACE/release/BetterDPI-openwrt-${{ matrix.series }}-all.${{ matrix.extension }}"
+          cp "$package" "$GITHUB_WORKSPACE/release/BetterDPI-$package_version-openwrt-${{ matrix.openwrt }}-${{ matrix.arch }}.${{ matrix.extension }}"
+          cp "$package" "$GITHUB_WORKSPACE/release/BetterDPI-openwrt-${{ matrix.series }}-${{ matrix.arch }}.${{ matrix.extension }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: openwrt-${{ matrix.openwrt }}
+          name: openwrt-${{ matrix.openwrt }}-${{ matrix.arch }}
           path: release/*
           if-no-files-found: error
 
@@ -120,7 +167,17 @@ jobs:
           pattern: openwrt-*
           path: release
           merge-multiple: true
-      - name: Add checksums and publish release
+      - name: Verify complete native release
+        run: |
+          package_version=$(sed -n 's/^PKG_VERSION:=//p' netify-stats/Makefile)
+          python3 netify-stats/packaging/build_update_manifest.py --release-dir release --version "$package_version" --tag "V$package_version"
+          cd release
+          packages=(BetterDPI-*.ipk BetterDPI-*.apk)
+          test "${#packages[@]}" -eq 12
+          sha256sum "${packages[@]}" update.json > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          python3 ../netify-stats/packaging/check_preparation.py --release .
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -128,23 +185,15 @@ jobs:
           package_version=$(sed -n 's/^PKG_VERSION:=//p' netify-stats/Makefile)
           tag="V$package_version"
           source_sha=$(git rev-parse HEAD)
-          python3 netify-stats/packaging/build_update_manifest.py --release-dir release --version "$package_version" --tag "$tag"
           if [ "$GITHUB_REF_TYPE" != tag ] && ! git ls-remote --exit-code --refs origin "refs/tags/$tag" >/dev/null; then
             gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$source_sha" >/dev/null
           fi
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$source_sha"
           cd release
-          sha256sum BetterDPI-* update.json > SHA256SUMS
           gh release create "$tag" BetterDPI-* update.json SHA256SUMS \
             --verify-tag --latest \
             --title "BetterDPI $tag" \
             --notes-file "$GITHUB_WORKSPACE/RELEASE-NOTES.md"
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$tag"
-          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
-          test "$(printf '%s\n' "$assets" | wc -l)" -eq 6
-          printf '%s\n' "$assets" | grep -Fx "BetterDPI-$package_version-openwrt-24.10.8-all.ipk"
-          printf '%s\n' "$assets" | grep -Fx "BetterDPI-$package_version-openwrt-25.12.5-all.apk"
-          printf '%s\n' "$assets" | grep -Fx 'BetterDPI-openwrt-24.10-all.ipk'
-          printf '%s\n' "$assets" | grep -Fx 'BetterDPI-openwrt-25.12-all.apk'
-          printf '%s\n' "$assets" | grep -Fx 'SHA256SUMS'
-          printf '%s\n' "$assets" | grep -Fx 'update.json'
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/published-assets"
+          printf '%s\n' BetterDPI-* update.json SHA256SUMS | sort | diff -u - "$RUNNER_TEMP/published-assets"

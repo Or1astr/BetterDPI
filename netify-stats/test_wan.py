@@ -88,6 +88,14 @@ class WanTest(unittest.TestCase):
         counts = dict(self.db.execute('SELECT category,SUM(upload) FROM wan_hourly GROUP BY category'))
         self.assertEqual(counts,{'unattributed':100,'tunnel':10})
 
+    def test_older_purge_and_tls_cannot_demote_active_vpn(self):
+        self.meter.update_metadata(self.metadata(detected_protocol_name='OpenVPN'))
+        self.meter.update_metadata(self.metadata(detected_protocol_name='TLS'))
+        self.meter.add_stats(self.event(kind='flow_purge', up=0, down=0, first_seen_at=99000),3600)
+        self.assertNotIn(('wan','one'), self.meter.closed)
+        self.meter.add_stats(self.event(),3600)
+        self.assertEqual(self.db.execute('SELECT category,protocol FROM wan_hourly').fetchone(),('tunnel','OpenVPN'))
+
     def test_late_generic_metadata_does_not_erase_observed_vpn_protocol(self):
         self.meter.update_metadata(self.metadata(detected_protocol_name='WireGuard'))
         self.meter.update_metadata(self.metadata(detected_protocol_name='UDP'))
@@ -104,6 +112,17 @@ class WanTest(unittest.TestCase):
         rows = dict(self.db.execute('SELECT protocol,category FROM wan_hourly'))
         self.assertEqual(rows, {'Tailscale': 'tunnel', ' ZeroTier ': 'tunnel',
                                 'UDP': 'unattributed', 'Tailscale-like': 'unattributed'})
+
+    def test_top_ten_keeps_all_bytes_and_stable_ties(self):
+        self.db.execute('CREATE TABLE IF NOT EXISTS interface_hourly (bucket INTEGER,name TEXT,upload INTEGER,download INTEGER)')
+        self.db.executemany('INSERT INTO wan_hourly VALUES (?,?,?,?,?,?,?,?,?,?,?)', [
+            (3600,iface,'forwarded','conntrack_lan_tuple',str(i),'peer%02d' % (30-i),
+             'TLS',i%3,1,1,3601) for iface in ('wan','wan2') for i in range(30)])
+        result = query_wan(self.db,3600,7200,7200)
+        self.assertEqual(len(result),2)
+        for row in result:
+            self.assertEqual((row['upload'],row['download'],row['events']),(30,30,30))
+            self.assertEqual([r['peer'] for r in row['details']],['peer%02d' % i for i in range(1,30,3)])
 
     def test_old_and_new_tunnel_evidence_share_totals_and_endpoint_ranking(self):
         def hourly(bucket, category, evidence, protocol, up):
@@ -360,6 +379,25 @@ class WanTest(unittest.TestCase):
             self.meter.add_stats(self.event(digest='a',last_seen_at=300001),3602)
             self.assertEqual(self.total(),(400,800))
 
+    def test_evicted_guard_never_implicates_a_connection_born_after_every_report(self):
+        # Simulate a saturated filter. Even a false positive cannot implicate
+        # a later connection, while a reused or undated key stays protected.
+        with patch('netify_wan.CURSOR_LIMIT',2):
+            for name in ('old','other','overflow'):
+                self.meter.add_stats(self.event(digest=name),3600)
+        for _latest, bits in self.meter.evicted.values():
+            bits[:] = b'\xff' * len(bits)
+        self.meter.add_stats(self.event(digest='old'),3600)
+        self.meter.update_metadata(self.metadata('same',first_seen_at=200000))
+        self.meter.add_stats(self.event(digest='same'),3600)
+        self.meter.update_metadata(self.metadata('new',first_seen_at=200001))
+        self.meter.add_stats(self.event(digest='new',last_seen_at=200012),3600)
+        self.meter.add_stats(self.event(digest='new',last_seen_at=200012),3600)
+        self.assertEqual(self.total(),(400,800))
+        self.assertEqual(self.meter.stats['capacity_omitted_events'],2)
+        self.assertEqual(self.meter.stats['duplicates'],1)
+        self.assertEqual(self.meter.stats['capacity_fresh_identities'],1)
+
     def test_expired_guards_cannot_allow_old_replays_after_rotation(self):
         with patch('netify_wan.CURSOR_LIMIT',2):
             for digest in ('a','b','c'):
@@ -434,6 +472,40 @@ class WanTest(unittest.TestCase):
         self.assertEqual(len(self.attribution.entries),4)
         self.assertTrue(self.attribution.egress_error)
         self.assertEqual(self.attribution.socket_owners,{})
+
+    def test_archive_normalizes_old_provider_and_service_labels_without_assuming_hosts(self):
+        from netify_query import aggregate
+        self.db.execute("INSERT INTO traffic_devices VALUES (1,'device','192.0.2.2')")
+        self.db.execute("INSERT INTO traffic_protocols VALUES (1,'TLS')")
+        self.db.executemany("INSERT INTO traffic_archive VALUES (1,?,1,100,200,1,0,3600)",
+                            [(key,) for key in ('netify.apple-icloud','community:icloud','netify.cloudflare',
+                                               'community:qcloud','community:tencent')])
+        def query(level):
+            return aggregate(self.db,0,'',7200,Classifier(Path(__file__).parent/'rules/community-rules.json'),
+                             {},{},1,1,'total','desc',['community:icloud'], identification=level)
+        self.assertEqual(query('')['total'],dict(upload=500,download=1000,flows=5))
+        row, = query('application')['applications']
+        self.assertEqual((row['id'],row['upload'],row['devices'][0]['upload']), ('community:icloud',200,200))
+        self.assertEqual({a['id'] for a in query('domain')['applications']},
+                         {'organization:tencent','infrastructure:cloudflare','infrastructure:qcloud'})
+        self.assertEqual(self.db.execute('SELECT count(*) FROM traffic_archive').fetchone()[0],5)
+
+    def test_archived_unknown_only_recovers_retained_protocol(self):
+        from netify_query import aggregate
+        self.db.execute("INSERT INTO traffic_devices VALUES (1,'device','192.0.2.2')")
+        self.db.execute("INSERT INTO traffic_protocols VALUES (1,'RTP')")
+        self.db.executemany("INSERT INTO traffic_archive VALUES (1,?,1,100,200,1,0,3600)",
+                            [('Unknown',),('netify.native',),('archive:domain',)])
+        def query(level):
+            return aggregate(self.db,0,'',7200,Classifier(Path(__file__).parent/'rules/community-rules.json'),
+                             {},{},1,1,'total','desc',['protocol:rtp'], identification=level)
+        self.assertEqual(query('')['total'],dict(upload=300,download=600,flows=3))
+        result=query('protocol')
+        self.assertEqual(result['total'],dict(upload=100,download=200,flows=1))
+        self.assertEqual(result['applications'][0]['id'],'protocol:rtp')
+        self.assertFalse(result['applications'][0]['application_identified'])
+        self.assertEqual(query('application')['applications'][0]['id'],'netify.native')
+        self.assertEqual(query('domain')['applications'][0]['id'],'archive:domain')
 
     def test_older_archive_retains_vpn_protocol_evidence_without_new_bytes(self):
         from netify_query import aggregate

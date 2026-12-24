@@ -34,6 +34,31 @@ def write(writer, timestamp=BASE, mac=MAC, ip='192.168.1.2', upload=100, downloa
 
 
 class MinuteTests(unittest.TestCase):
+    def test_repeated_device_timeout_cannot_exhaust_global_issue_limit(self):
+        with database() as (db, writer, series), patch.object(minute,'MAX_ISSUES',2):
+            for t in range(0,61,3):
+                series.heartbeat(BASE+t,True)
+            for i in range(5):
+                series.track_device(BASE,MAC,'192.0.2.1',0,failed=True)
+                series.flush(BASE+60)
+            series.track_device(BASE,'second','192.0.2.2',1)
+            series.flush(BASE+60)
+            series.track_device(BASE,'second','192.0.2.2',-1)
+            series.flush(BASE+60)
+            self.assertEqual(series.scoped_rows,1)
+            self.assertEqual(series.counters['issue_limit'],0)
+            self.assertEqual(minute.query_series(db, BASE,BASE+60,'unrelated')['timeline'][0]['coverage'],'complete')
+            series.track_device(BASE,'third','192.0.2.3',1)
+            series.flush(BASE+60)
+            series.track_device(BASE,'third','192.0.2.3',-1,failed=True)
+            series.flush(BASE+60)
+            self.assertEqual(series.scoped_rows,2)
+            self.assertEqual(series.counters['issue_limit'],0)
+            series.track_device(BASE,'fourth','192.0.2.4',0,failed=True)
+            series.flush(BASE+60)
+            self.assertEqual(series.counters['issue_limit'],1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM minute_issues').fetchone(),(2,))
+
     def test_same_minute_flush_avoids_recounts_until_row_limit_is_at_risk(self):
         with database() as (db, writer, series), patch.object(minute, 'MAX_ROWS', 3):
             devices = [write(writer, ip='192.0.2.' + str(i)) for i in range(1, 5)]
@@ -90,6 +115,37 @@ class MinuteTests(unittest.TestCase):
             self.assertEqual([(row['upload'], row['download']) for row in rows], [(None, None), (100, 200), (300, 400)])
             rows = minute.query_series(db, BASE, BASE + 63, device='02:00:00:00:00:01')['timeline']
             self.assertTrue(all(row['covered'] and row['upload'] == 0 for row in rows))
+
+    def test_device_attribution_is_separate_from_capture_and_other_devices(self):
+        with database() as (db, writer, series):
+            device = write(writer)
+            db.execute('INSERT INTO device_minutes VALUES (?,?,120,240)',(BASE,device))
+            db.execute('INSERT INTO minute_coverage VALUES (?,?,4)',(BASE,(1<<60)-1))
+            db.executemany('INSERT INTO minute_issues VALUES (?,?,?,?)',[
+                (BASE,'device-b','192.0.2.3',1),(BASE,'device-b','192.0.2.4',1),
+                (BASE,'device-c','192.0.2.5',2)])
+            def point(mac=''):
+                return minute.query_series(db,BASE,BASE+60,mac)['timeline'][0]
+            self.assertEqual(point()['coverage'],'attribution')
+            self.assertEqual(point()['affected_devices'],1)
+            self.assertEqual(point()['issues'],['device','waiting','unattributed'])
+            self.assertEqual(point()['observed_seconds'],60)
+            self.assertEqual(point(MAC)['issues'],['unattributed'])
+            self.assertEqual(point('device-b')['coverage'],'missing')
+            db.execute('UPDATE minute_coverage SET mask=mask-1')
+            self.assertEqual(point()['coverage'],'partial')
+            self.assertEqual(point()['issues'][0],'capture')
+            self.assertEqual(point()['upload'],120)
+
+    def test_current_flush_delay_cannot_conceal_an_internal_gap(self):
+        with database() as (db, writer, series):
+            device = write(writer)
+            db.execute('INSERT INTO device_minutes VALUES (?,?,100,200)', (BASE,device))
+            db.execute('INSERT INTO minute_coverage VALUES (?,?,0)',(BASE,(1<<20)-1))
+            self.assertEqual(minute.query_series(db,BASE,BASE+23)['timeline'][0]['coverage'],'live')
+            self.assertEqual(minute.query_series(db,BASE,BASE+60)['timeline'][0]['coverage'],'partial')
+            db.execute('UPDATE minute_coverage SET mask=mask-2')
+            self.assertEqual(minute.query_series(db,BASE,BASE+22)['timeline'][0]['coverage'],'partial')
 
     def test_disconnect_stall_and_restart_do_not_fill_gaps(self):
         with database() as (db, writer, series):
@@ -225,6 +281,309 @@ class MinuteTests(unittest.TestCase):
 
 
 class CollectorMinuteTests(unittest.TestCase):
+    def test_reused_digest_does_not_share_a_late_proxy_correction(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            c.add_stats(dict(self.event(),type='flow_purge'),BASE+1)
+            c.update_metadata(self.metadata(first_seen_at=(BASE+2)*1000))
+            c.add_stats(self.event(upload=77,download=91),BASE+3)
+            c.reconcile_original('br-lan', (6,'10.1.1.2',12345,'203.0.113.4',443))
+            self.assertEqual((c.upload,c.download),(100,291))
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(flows) FROM hourly').fetchone(),(100,2))
+            c.minutes.flush(BASE+4)
+            self.assertEqual(c.db.execute('SELECT SUM(upload) FROM device_minutes').fetchone()[0],100)
+
+    def test_late_redirect_on_old_tuple_cannot_attach_to_a_different_successor(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            c.add_stats(dict(self.event(),type='flow_purge'),BASE+1)
+            c.update_metadata(self.metadata(first_seen_at=(BASE+2)*1000,other_port=2443))
+            c.reconcile_original('br-lan', (6,'10.1.1.2',12345,'203.0.113.4',443))
+            c.add_stats(self.event(upload=77,download=91),BASE+3)
+            self.assertEqual((c.upload,c.download),(77,291))
+            self.assertIsNone(c.flows[('br-lan','one')]['redirect'])
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(flows) FROM hourly').fetchone(),(77,2))
+
+    def test_late_service_label_survives_later_proxy_reconciliation(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            c.add_stats(self.event(), BASE+5)
+            c.minutes.flush(BASE+6)
+            c.db.commit()
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000, detected_application_name='netify.apple-icloud'))
+            self.assertEqual(c.db.execute('SELECT application,upload,download,flows FROM hourly').fetchall(),
+                             [('netify.apple-icloud',100,200,1)])
+            c.reconcile_original('br-lan', (6,'10.1.1.2',12345,'203.0.113.4',443))
+            c.minutes.flush(BASE+7)
+            self.assertEqual(c.db.execute('SELECT upload,download,flows FROM hourly').fetchall(),[(0,200,1)])
+            self.assertEqual(c.db.execute('SELECT upload,download FROM device_minutes').fetchall(),[(0,200)])
+            self.assertEqual((c.minute_correction_count,c.upload,c.download),(0,0,200))
+
+    def test_label_move_respects_expiry_capacity_and_weak_evidence(self):
+        with self.collector() as c, patch.object(collector,'LABEL_LIMIT',2):
+            for digest in ('old','one','two'):
+                c.update_metadata(self.metadata(digest,first_seen_at=BASE*1000,ip_protocol=17))
+                c.add_stats(self.event(digest),BASE+2)
+            self.assertEqual(len(c.unlabelled),2)
+            for digest,fields in [('old',{'host_server_name':'old.example'}),
+                                  ('one',{'dns_host_name':'dns.example'}),
+                                  ('two',{'detected_application_name':'netify.cloudflare'})]:
+                c.update_metadata(self.metadata(digest,ip_protocol=17,first_seen_at=BASE*1000, **fields))
+            with patch.object(collector.time,'monotonic',return_value=time.monotonic()+61):
+                c.update_metadata(self.metadata('one',ip_protocol=17,first_seen_at=BASE*1000,host_server_name='one.example'))
+            c.update_metadata(self.metadata('two',ip_protocol=17,first_seen_at=(BASE+8)*1000,host_server_name='new.example'))
+            self.assertEqual(c.db.execute('SELECT host,upload,download,flows FROM hourly').fetchall(),
+                             [('203.0.113.4',300,600,3)])
+
+    def test_label_move_never_resurrects_a_pruned_row(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17))
+            c.add_stats(self.event(),BASE+8)
+            c.db.execute('DELETE FROM hourly_data')
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17,host_server_name='example.com'))
+            self.assertFalse(c.db.execute('SELECT 1 FROM hourly_data').fetchone())
+
+    def test_failed_optional_move_keeps_accepted_bytes_and_collection_live(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17))
+            c.add_stats(self.event(), BASE+2)
+            with patch.object(c.writer,'write',side_effect=sqlite3.OperationalError('simulated write failure')):
+                c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17,host_server_name='service.example'))
+            c.add_stats(self.event(),BASE+4)
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(download),SUM(flows) FROM hourly').fetchone(),(200,400,1))
+            self.assertEqual(c.lan_stats['label_write_errors'],1)
+
+    def test_delayed_reports_in_one_old_minute_count_one_connection(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            for i in (1,2):
+                event=self.event()
+                event['flow'].update(last_seen_at=(BASE+i)*1000,total_bytes=300*i)
+                c.add_stats(event,BASE+3800+i)
+            self.assertEqual(c.db.execute('SELECT bucket,upload,flows FROM hourly').fetchall(), [(BASE,200,1)])
+
+    def test_rollback_cannot_move_another_connections_counters(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata('other',first_seen_at=BASE*1000,ip_protocol=17))
+            c.add_stats(self.event('other'),BASE+4)
+            c.minutes.flush(BASE+5)
+            c.db.commit()
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17))
+            c.add_stats(self.event(),BASE+6)
+            c.db.rollback()
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,ip_protocol=17,host_server_name='bad.example'))
+            self.assertEqual(c.db.execute('SELECT host,upload,download FROM hourly').fetchall(),[('203.0.113.4',100,200)])
+
+    def test_generic_platform_update_does_not_erase_native_service(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,detected_application_name='netify.apple-icloud'))
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000,detected_application_name='netify.akamai'))
+            c.add_stats(self.event(),BASE+1)
+            self.assertEqual(c.db.execute('SELECT application FROM hourly').fetchone(), ('netify.apple-icloud',))
+            c.update_metadata(self.metadata(first_seen_at=(BASE+2)*1000,detected_application_name='netify.akamai'))
+            c.add_stats(self.event(),BASE+3)
+            self.assertEqual(c.db.execute('SELECT COUNT(*) FROM hourly').fetchone(),(2,))
+
+    def test_partial_birth_labels_do_not_split_an_active_flow(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata())
+            for n in (1,2,3):
+                event=self.event()
+                if n==2:
+                    event['flow']['first_seen_at']=BASE*1000
+                c.add_stats(event,BASE+n)
+            self.assertEqual(c.db.execute('SELECT upload,flows FROM hourly').fetchall(),[(300,1)])
+
+    def test_server_name_beats_dns_and_invalid_server_can_fall_back(self):
+        with self.collector() as c:
+            c.update_metadata(self.metadata(host_server_name='chatgpt.com', detected_protocol_name='WireGuard'))
+            c.update_metadata(self.metadata(dns_host_name='unrelated.example', detected_protocol_name='TLS'))
+            c.add_stats(self.event(),BASE+1)
+            self.assertEqual(c.db.execute('SELECT host, protocol FROM hourly').fetchone(),
+                             ('chatgpt.com','WireGuard'))
+            _, m = c.normalize_metadata(self.metadata(host_server_name='bad.example..',dns_host_name='chatgpt.com'))
+            self.assertEqual(m['host'],'chatgpt.com')
+
+    def test_old_zero_purge_does_not_clear_new_flow_or_merge_incarnations(self):
+        with self.collector() as c:
+            for i in (0,10):
+                c.update_metadata(self.metadata(first_seen_at=(BASE+i)*1000))
+                c.add_stats(self.event(),BASE+i+1)
+            stale = self.event(upload=0,download=0)
+            stale['type']='flow_purge'
+            stale['flow']['first_seen_at']=BASE*1000
+            c.add_stats(stale,BASE+12)
+            self.assertIn(('br-lan','one'), c.flows)
+            c.add_stats(self.event(),BASE+13)
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(flows) FROM hourly').fetchone(), (300,2))
+
+    def test_queued_decimal_counters_preserve_dedup_and_generation(self):
+        with self.collector() as c:
+            event = self.event()
+            event['flow'].update(total_bytes='300', first_seen_at=str(BASE*1000),last_seen_at=str((BASE+1)*1000))
+            c.add_stats(event,BASE+1)
+            c.update_metadata(self.metadata(first_seen_at=BASE*1000))
+            c.add_stats(event,BASE+2)
+            self.assertEqual(c.upload,100)
+            self.assertEqual(c.lan_stats['duplicates'],1)
+            c.add_stats(dict(event,flow=dict(event['flow'],digest='two')),BASE+3)
+            c.update_metadata(self.metadata('two',first_seen_at=(BASE+2)*1000))
+            self.assertEqual(c.upload,100)
+            self.assertEqual(c.lan_stats['identity_mismatch'],1)
+
+    def test_local_route_and_router_origin_or_exact_reverse_owner_are_required(self):
+        for evidence in ('incoming', 'outgoing', 'socket', 'wrong-port', 'stale-socket', 'nonlocal', 'collision'):
+            with self.subTest(evidence=evidence), self.collector() as c, patch(
+                    'netify_accounting.forward_ifindex',return_value=None if evidence=='nonlocal' else 0):
+                c.accounting.tunnels = {'tun42': ('tun',42)}
+                c.update_metadata(self.metadata(local_mac='aa:aa:aa:aa:aa:aa', other_mac=MAC, ip_protocol=6,
+                    local_ip='10.1.1.1', other_ip='10.1.1.2', local_port=43123, other_port=8000, other_type='local'))
+                c.add_stats(self.event(),BASE+5)
+                self.assertEqual(c.tunnel_wait_count,1)
+                router = ('10.1.1.1','10.1.1.2','43123','8000')
+                client = ('10.1.1.2','10.1.1.1','8000','43123')
+                if evidence in ('socket','wrong-port','stale-socket','collision'):
+                    port = 8001 if evidence == 'wrong-port' else 8000
+                    c.proxy._apply_sockets(f'tcp 0 0 10.1.1.1:43123 10.1.1.2:{port} ESTABLISHED 42/local')
+                    c.proxy.owners_updated = time.monotonic() - (40 if evidence=='stale-socket' else 0)
+                    if evidence=='collision':
+                        c.proxy.observe_event(6,(router,client))
+                        c.proxy.observe_event(6,(('10.11.1.9','10.1.1.2','50000','8000'),client))
+                else:
+                    c.proxy.observe_event(6, (router,client) if evidence=='incoming' else (client,router))
+                c.retry_tunnels(time.monotonic())
+                resolved = evidence in ('incoming','outgoing','socket')
+                self.assertEqual(c.tunnel_wait_count,int(not resolved))
+                self.assertEqual(c.minutes.counters['local_service_events'],int(resolved))
+                if resolved:
+                    counter = {'incoming':'local_reverse','outgoing':'local_direct','socket':'local_socket'}[evidence]
+                    self.assertEqual(c.lan_stats[counter+'_upload'],200)
+                    self.assertEqual(c.lan_stats[counter+'_download'],100)
+                self.assertEqual((c.upload,c.download),(0,0))
+
+    def test_tunnel_wait_accepts_late_redirect_without_double_counting(self):
+        line = ('ipv4 2 tcp 6 100 src=10.1.1.2 dst=203.0.113.4 sport=12345 dport=443 '
+                'src=10.1.1.1 dst=10.1.1.2 sport=7892 dport=12345')
+        with self.collector() as c, patch('netify_accounting.forward_ifindex',return_value=0):
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.proxy.ports.clear()
+            c.update_metadata(self.metadata('orig'))
+            c.add_stats(self.event('orig'),BASE+5)
+            c.update_metadata(self.metadata('translated',local_mac='aa:aa:aa:aa:aa:aa', other_mac=MAC,
+                local_ip='10.1.1.1', other_ip='10.1.1.2', local_port=7892, other_port=12345, other_type='local'))
+            c.add_stats(self.event('translated',upload=200,download=100),BASE+6)
+            self.assertEqual(c.tunnel_wait_count,1)
+            c.proxy._apply_sockets('tcp 0 0 0.0.0.0:7892 0.0.0.0:* LISTEN 42/mihomo')
+            c.proxy.owners_updated=time.monotonic()
+            c.proxy.entries=dict(RedirectMap.parse(line,{7892}))
+            c.retry_tunnels(time.monotonic())
+            self.assertEqual((c.tunnel_wait_count,c.proxy_upload),(0,100))
+            self.assertEqual((c.upload,c.download),(100,200))
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(download),SUM(flows) FROM hourly').fetchone(),(100,200,1))
+            c.minutes.flush(BASE+8)
+            self.assertEqual(c.db.execute('SELECT SUM(upload),SUM(download) FROM device_minutes').fetchone(),(100,200))
+            self.assertEqual(c.minutes.counters['local_service_events'],0)
+
+    def test_failed_tunnel_replay_keeps_later_items_and_wait_counters_matched(self):
+        with self.collector() as c:
+            c.accounting.tunnels={'tun42': ('tun',42)}
+            c.accounting.tunnel_route = lambda *args: None
+            c.update_metadata(self.metadata(other_mac='aa:aa:aa:aa:aa:aa',ip_protocol=17,other_type='local'))
+            c.add_stats(self.event(),BASE+5)
+            c.add_stats(self.event(upload=72,download=4),BASE+8)
+            c.accounting.tunnel_route = lambda *args: 'tun42'
+            with patch.object(c.writer,'write',side_effect=sqlite3.OperationalError('write failed')):
+                with self.assertRaises(sqlite3.OperationalError):
+                    c.retry_tunnels(time.monotonic())
+            self.assertEqual(sum(len(v) for v in c.tunnel_wait.values()),1)
+            self.assertEqual(sum(c.minutes.scoped_waits.values()),1)
+            c.retry_tunnels(time.monotonic())
+            self.assertFalse(c.tunnel_wait or c.tunnel_wait_count or c.minutes.scoped_waits)
+            self.assertEqual((c.upload,c.download),(72,4))
+            self.assertEqual(c.lan_stats['tunnel_recovered_upload'],72)
+
+    def test_late_redirect_on_second_metadata_replays_existing_wait(self):
+        line = ('ipv4 2 tcp 6 100 src=10.1.1.2 dst=203.0.113.4 sport=12345 dport=443 '
+                'src=10.1.1.1 dst=10.1.1.2 sport=7892 dport=12345')
+        with self.collector() as c, patch('netify_accounting.forward_ifindex',return_value=0):
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.proxy.ports.clear()
+            message = self.metadata(other_mac='aa:aa:aa:aa:aa:aa',other_ip='10.1.1.1',
+                                    other_port=7892,other_type='local',first_seen_at=BASE*1000)
+            c.update_metadata(message)
+            c.add_stats(self.event(),BASE+2)
+            self.assertEqual(c.tunnel_wait_count,1)
+            c.proxy.ports={7892}
+            c.proxy.entries=dict(RedirectMap.parse(line,{7892}))
+            c.update_metadata(message)
+            c.retry_tunnels(time.monotonic())
+            self.assertEqual((c.tunnel_wait_count,c.proxy_upload,c.upload,c.download),(0,100,100,0))
+            self.assertFalse(c.minutes.scoped_finished)
+
+    def test_tunnel_timeout_only_expires_the_oldest_deltas(self):
+        with self.collector() as c, patch.object(collector.time,'monotonic',return_value=100) as mono:
+            c.accounting.tunnels={'tun42': ('tun',42)}
+            c.accounting.tunnel_route = lambda *args: None
+            c.update_metadata(self.metadata(other_mac='aa:aa:aa:aa:aa:aa',ip_protocol=17,other_type='local'))
+            c.add_stats(self.event(),BASE+49)
+            mono.return_value = 135
+            c.add_stats(self.event(upload=321,download=54),BASE+84)
+            self.assertEqual(c.tunnel_wait_count,2)
+            mono.return_value = 141
+            c.accounting.tunnel_route = lambda *args: 'tun42'
+            c.retry_tunnels(mono.return_value)
+            self.assertEqual(c.tunnel_wait_count,0)
+            self.assertEqual((c.upload,c.download),(321,54))
+            self.assertEqual(c.lan_stats['tunnel_unresolved_upload'],100)
+            self.assertEqual(c.minutes.scoped_finished,{(BASE,MAC,'10.1.1.2')})
+
+    def test_zero_tunnel_purge_does_not_mark_an_extra_minute_as_missing(self):
+        with self.collector() as c, patch('netify_accounting.forward_ifindex',return_value=None):
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.update_metadata(self.metadata(other_mac='aa:aa:aa:aa:aa:aa',ip_protocol=17,other_type='local'))
+            c.add_stats(self.event(),BASE+59)
+            c.add_stats(dict(self.event(upload=0,download=0),type='flow_purge'),BASE+61)
+            c.retry_tunnels(float('inf'))
+            self.assertEqual(c.tunnel_wait_count,0)
+            self.assertNotIn(('br-lan','one'),c.flows)
+            self.assertEqual(c.lan_stats['tunnel_unresolved'],1)
+            self.assertEqual(c.minutes.scoped_finished,{(BASE,MAC,'10.1.1.2')})
+
+    def test_local_delivery_evidence_arriving_while_waiting_clears_minute(self):
+        with self.collector() as c, patch('netify_accounting.forward_ifindex',return_value=0):
+            c.accounting.tunnels = {'tun42': ('tun',42)}
+            c.update_metadata(self.metadata(local_mac='aa:aa:aa:aa:aa:aa', other_mac=MAC, ip_protocol=17,
+                local_ip='10.1.1.1', other_ip='10.1.1.2', local_port=53, other_port=8000, other_type='local'))
+            for n in range(0,61,3):
+                c.minutes.heartbeat(BASE+n,True)
+            c.add_stats(self.event(),BASE+5)
+            self.assertEqual(c.tunnel_wait_count,1)
+            c.proxy._apply_sockets('udp 0 0 0.0.0.0:53 0.0.0.0:* 42/dnsmasq')
+            c.proxy.owners_updated = time.monotonic()
+            c.retry_tunnels(time.monotonic())
+            self.assertEqual(c.tunnel_wait_count,0)
+            self.assertEqual(c.minutes.counters['local_service_events'],1)
+            self.assertEqual((c.upload, c.download), (0,0))
+            c.minutes.flush(BASE+60)
+            self.assertEqual(minute.query_series(c.db, BASE, BASE+59, MAC)['timeline'][0]['coverage'],'complete')
+
+    def test_late_identity_moves_only_its_own_contribution_once(self):
+        with self.collector() as c:
+            for digest in ('one','other'):
+                c.update_metadata(self.metadata(digest,first_seen_at=BASE*1000,ip_protocol=17))
+                c.add_stats(self.event(digest),BASE+3)
+            c.commit_collection()
+            m = self.metadata(first_seen_at=BASE*1000,ip_protocol=17,host_server_name='chatgpt.com',
+                              detected_protocol_name='QUIC')
+            c.update_metadata(m)
+            c.update_metadata(m)
+            c.add_stats(self.event(upload=5,download=11),BASE+4)
+            self.assertEqual(c.db.execute('SELECT host,upload,download,flows FROM hourly ORDER BY host').fetchall(),
+                             [('203.0.113.4',100,200,1),('chatgpt.com',105,211,1)])
+            self.assertEqual((c.upload,c.download,c.events),(205,411,3))
+            self.assertEqual(c.lan_stats['label_corrected_upload'],100)
+            self.assertEqual(c.db.execute('SELECT SUM(refs) FROM hourly_label_refs').fetchone()[0],2)
+
     def test_continuous_tcp_upload_survives_four_minutes_and_late_reconciliation(self):
         with self.collector() as instance:
             with patch.object(collector.time, 'monotonic', return_value=100):
@@ -440,7 +799,7 @@ class CollectorMinuteTests(unittest.TestCase):
             self.assertEqual(row(idle)['coverage'], 'missing')
             instance.update_metadata(self.metadata('one'))
             flush()
-            self.assertEqual((row(MAC)['coverage'], row(MAC)['upload']), ('partial', 100))
+            self.assertEqual((row(MAC)['coverage'], row(MAC)['upload']), ('waiting', 100))
             self.assertEqual(row(idle)['coverage'], 'missing')
             instance.update_metadata(self.metadata('two'))
             flush()

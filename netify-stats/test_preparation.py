@@ -1,6 +1,5 @@
 """Packaging source checks only: never invokes a builder or lifecycle hook."""
 import importlib.util
-import ast
 import json
 from pathlib import Path
 import shutil
@@ -14,77 +13,72 @@ spec.loader.exec_module(preparation)
 
 
 class PreparationTest(unittest.TestCase):
-    def test_accounting_and_optional_detection_have_no_back_dependencies(self):
-        for caller, dependency, error in (
-                ('anti_pcdn.engine', 'netify_storage', 'traffic accounting'),
-                ('netify_query', 'anti_pcdn.engine', 'optional detection'),
-                ('netify_storage', 'netify_features', 'optional detection')):
-            with self.subTest(caller=caller, dependency=dependency):
-                trees = {caller: ast.parse('import '+dependency), dependency: ast.parse('')}
-                with self.assertRaisesRegex(AssertionError, error):
-                    preparation.check_imports(trees, {'anti_pcdn'})
+    def package_fixture(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name in (ROOT/'packaging/source-files.txt').read_text().splitlines():
+            target = root/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT/name, target)
+        return root
 
-    def package_fixture(self, root):
-        files = {
-            'features/anti_pcdn/__init__.py': ('', '/usr/lib/netify-stats/anti_pcdn/__init__.py'),
-            'features/anti_pcdn/engine.py': ('from .scoring import score\n', '/usr/lib/netify-stats/anti_pcdn/engine.py'),
-            'features/anti_pcdn/scoring.py': ('def score(): return 0\n', '/usr/lib/netify-stats/anti_pcdn/scoring.py'),
-            'netify_features.py': ('def start():\n    from anti_pcdn.engine import Engine\n', '/usr/lib/netify-stats/netify_features.py'),
-        }
-        manifest = {}
-        for source, (content, target) in files.items():
-            path = root/source
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
-            manifest[source] = [target, '0644']
-        return manifest
+    def test_native_boundaries(self):
+        for src, header, message in (
+                ('native/collector.cpp','anti.hpp','Accounting must stay independent'),
+                ('native/history.cpp','db.hpp','Protection cannot depend on SQLite')):
+            with self.subTest(src=src):
+                root = self.package_fixture()
+                path = root/src
+                path.write_text('#include "'+header+'"\n'+path.read_text())
+                with self.assertRaisesRegex(AssertionError, message):
+                    preparation.check(root)
 
-    def test_current_sources_and_recipe_agree_but_are_not_release_ready(self):
-        result = preparation.check()
+    def test_current_sources_and_recipe_agree(self):
+        result = preparation.check(self.package_fixture())
         self.assertEqual(result['source_checks'], 'passed')
-        self.assertFalse(result['public_release_ready'])
+        self.assertEqual(result['runtime_files'], 23)
 
     def test_missing_query_module_is_detected_even_if_both_lists_omit_it(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = json.loads((ROOT/'packaging/runtime-manifest.json').read_text())
-            for filename in (*manifest, 'Makefile', 'packaging/runtime-manifest.json'):
-                target = root/filename
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT/filename, target)
-            manifest.pop('netify_query.py')
-            (root/'packaging/runtime-manifest.json').write_text(json.dumps(manifest))
-            recipe = (root/'Makefile').read_text().replace(' ./netify_query.py', '')
-            (root/'Makefile').write_text(recipe)
-            with self.assertRaisesRegex(AssertionError, 'imports uninstalled module netify_query'):
-                preparation.check(root)
+        root = self.package_fixture()
+        path = root/'packaging/source-files.txt'
+        sources = path.read_text().splitlines()
+        sources.remove('native/query.cpp')
+        path.write_text('\n'.join(sources)+'\n')
+        with self.assertRaisesRegex(AssertionError, 'Native source missing from SDK input list'):
+            preparation.check(root)
+        (root/'native/query.cpp').unlink()
+        with self.assertRaisesRegex(AssertionError, 'Missing native module query'):
+            preparation.check(root)
 
-    def test_nested_imports_follow_installed_layout_and_include_lazy_imports(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = self.package_fixture(root)
-            trees, packages = preparation.python_modules(root, manifest)
-            preparation.check_imports(trees, packages)
-            self.assertIn('anti_pcdn.scoring', trees)
-            manifest.pop('features/anti_pcdn/engine.py')
-            with self.assertRaisesRegex(AssertionError, 'imports uninstalled module anti_pcdn.engine'):
-                preparation.check_imports(*preparation.python_modules(root, manifest))
+    def test_native_runtime_inventory_has_no_interpreter_or_private_state(self):
+        manifest=json.loads((ROOT/'packaging/runtime-manifest.json').read_text())
+        self.assertIn('@betterdpid',manifest)
+        for src,(path,_) in manifest.items():
+            self.assertFalse(src.endswith(('.py','.pyc')))
+            self.assertFalse(path.startswith(('/tmp/','/var/run/','/etc/config/')))
+        self.assertEqual(manifest['@betterdpid'],['/usr/sbin/betterdpid','0755'])
 
-    def test_unrelated_flat_module_does_not_satisfy_relative_package_import(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = self.package_fixture(root)
-            manifest['features/anti_pcdn/scoring.py'][0] = '/usr/lib/netify-stats/scoring.py'
-            with self.assertRaisesRegex(AssertionError, 'imports uninstalled module anti_pcdn.scoring'):
-                preparation.check_imports(*preparation.python_modules(root, manifest))
+    def test_prepare_copies_shared_queue_header(self):
+        root = self.package_fixture()
+        path = root/'Makefile'
+        path.write_text(path.read_text().replace('./egress_queue.h ', ''))
+        with self.assertRaisesRegex(AssertionError, 'Missing Build/Prepare input'):
+            preparation.check(root)
 
-    def test_package_initializer_is_required(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = self.package_fixture(root)
-            manifest.pop('features/anti_pcdn/__init__.py')
-            with self.assertRaisesRegex(AssertionError, 'imports uninstalled package anti_pcdn'):
-                preparation.check_imports(*preparation.python_modules(root, manifest))
+    def test_sdk_rejects_unlisted_development_files(self):
+        root = self.package_fixture()
+        (root/'diagnostics.json').write_text('{}')
+        with (root/'packaging/source-files.txt').open('a') as stream:
+            stream.write('diagnostics.json\n')
+        with self.assertRaisesRegex(AssertionError, 'Unexpected file'):
+            preparation.check(root)
+
+    def test_native_hook_must_not_start_an_interpreter(self):
+        root = self.package_fixture()
+        (root/'packaging/native/rpc-stats').write_text('#!/bin/sh\nexec python3\n')
+        with self.assertRaisesRegex(AssertionError, 'Wrong native hook'):
+            preparation.check(root)
 
 
 if __name__ == '__main__':
