@@ -5,6 +5,49 @@ const source = fs.readFileSync(__dirname + '/netify-stats.js', 'utf8');
 const {walk, text, setup, base} = require('./test_ui_helpers.cjs');
 function deferred() {let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}
 (async()=>{
+ const clear = root => root.querySelector('.ns-clear-history');
+ const log=[], selector=base();
+ selector.device_choices=[{mac:'02:00:00:00:00:01',ip:'192.0.2.7',name:'Lab'}];
+ let confirmed=false;
+ const reset=deferred(), stale=deferred();
+ const page=setup(selector,{
+  clear_history:value=>{log.push(value);return reset.promise;},
+  summary:(_hours,device,apps,devices,_sort,_direction,_expanded,search,focus)=>{
+   if(!log.length)return stale.promise;
+   assert.deepEqual([device,apps,devices,search,focus],['',1,1,'','']);
+   return base();
+  }
+ },{confirm:message=>{assert(message.includes('所有设备、所有时段'));return confirmed;}});
+ const button=clear(page.root);
+ await button.attrs.click();
+ assert.deepEqual(log,[]);
+ confirmed=true;
+ page.view.deviceSelect.value=selector.device_choices[0].mac;
+ page.view.searchInput.value=page.view.searchTerm='old';
+ page.view.applicationFilter='old';
+ page.view.storageInput.value='128';
+ page.view.appPage=page.view.devicePage=4;
+ const loading=page.view.refresh();
+ const clearing=button.attrs.click();
+ assert(button.disabled);
+ button.attrs.click();
+ stale.resolve({...selector,app_count:800});
+ await loading;
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(log,[true]);
+ reset.resolve({cleared:true});
+ await clearing;
+ assert(!button.disabled);
+ assert.equal(page.view.storageInput.value,'128');
+ assert(!text(page.root).includes('192.0.2.7'));
+ assert(text(page.root).includes('已清空流量历史'));
+ for(const response of [{error:'busy'},{},{cleared:1}]) {
+  const failure=setup(selector,{clear_history:()=>response});
+  await clear(failure.root).attrs.click();
+  assert(text(failure.root).includes('无法确认清空结果'));
+  assert.equal(failure.view.currentData,selector);
+  assert(!clear(failure.root).disabled);
+ }
  const pending=deferred(), writes=[], data=base();
  const {root}=setup(data,{set_storage:value=>{writes.push(value);return pending.promise;}});
  const input=walk(root).find(n=>n.attrs['aria-label']==='记录容量上限 MiB');
@@ -87,7 +130,7 @@ function deferred() {let resolve;const promise=new Promise(r=>resolve=r);return 
  }}).view;
  const initial=queued.currentData, firstRefresh=queued.refresh();
  assert.equal(queued.refresh(),firstRefresh); // Repeated polling shares the read.
- for (const hours of ['1','5','24','168']) {
+ for (const hours of ['1','24','168']) {
   queued.hoursSelect.value=hours;
   assert.equal(queued.refresh(),firstRefresh);
  }

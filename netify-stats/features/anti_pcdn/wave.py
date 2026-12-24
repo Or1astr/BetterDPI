@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 import math
 
 from . import conntrack
-from .history import peer_key, receiver_network
-from .scoring import KIB, MIB, REVOKING_GUARDS, fast_score
-from .config import domain_matches
+from .history import (peer_key, receiver_network, distribution_sample, MIN_NETWORKS as NETWORKS,
+                      MIN_DISTRIBUTED_UPLOAD as MIN_EVIDENCE, DISTRIBUTION_RATIO as MIN_RATIO)
+from .scoring import KIB, REVOKING_GUARDS
+from .fast import fast_candidate
 
 PATH = 'wave_upload'
 WINDOW = 12
@@ -27,11 +28,6 @@ MIN_INTERVAL = 0.010
 DISCOVERY_INTERVAL = 0.050
 MAX_SAMPLE_GAP = 0.6
 MIN_GROWTH = 8*KIB
-NETWORKS = 4
-MIN_EVIDENCE = MIB
-MAX_SHARE = 384*KIB
-MIN_PEER = 128*KIB
-MIN_RATIO = 8
 
 
 def socket_key(row):
@@ -136,16 +132,6 @@ class Cohort:
             row[2].update(stamps)
             if stamps:
                 row[3].add((cur.identity[3], cur.identity[5]))
-        nets = {}
-        for addr, (sent, received, ticks, ports) in peers.items():
-            if sent < MIN_PEER or sent < MIN_RATIO*max(1, received) or not ticks:
-                continue
-            network = receiver_network(addr)
-            if network not in nets or sent > nets[network][0]:
-                nets[network] = sent, addr, ticks, ports
-        total = sum(min(MAX_SHARE, r[0]) for r in nets.values())
-        ticks = {t for r in nets.values() for t in r[2]}
-        ports = {pair for r in nets.values() for pair in r[3]}
         upload = sum(v[0] for v in peers.values())
         download = sum(v[1] for v in peers.values())
         if (now >= self.confirmed_until or download >= MIN_GROWTH and upload < MIN_RATIO*download
@@ -153,14 +139,18 @@ class Cohort:
                        and peers[addr][0] < MIN_RATIO*peers[addr][1]
                        for _, addr in (self.confirmed[0] if self.confirmed else ()))):
             self.cancel()
-        if (len(nets) < NETWORKS or total < MIN_EVIDENCE or len(ticks) < 3 or len(ports) < 3
-                or upload < MIN_RATIO*max(1, download)
-                or max(ticks) - min(ticks) < 0.1 - 1e-6 or now - max(ticks) > WINDOW
-                or sum(now - max(r[2]) <= EVIDENCE_WINDOW/2 for r in nets.values()) < 2):
+        proof = distribution_sample(peers)
+        if not proof or upload < MIN_RATIO * max(1, download):
             self.evidence = ()
             return
-        self.armed_until = max(ticks) + WINDOW
-        self.evidence = (tuple((net, r[1]) for net, r in nets.items()), total, len(ticks), upload, download)
+        networks, total, ticks = proof
+        latest = max(ticks)
+        if (latest - min(ticks) < 0.1 - 1e-6 or now - latest > WINDOW
+                or sum(now - max(peers[addr][2]) <= EVIDENCE_WINDOW/2 for addr in networks.values()) < 2):
+            self.evidence = ()
+            return
+        self.armed_until = latest + WINDOW
+        self.evidence = (tuple(networks.items()), total, len(ticks), upload, download)
 
 
 class WavePlanner:
@@ -337,15 +327,9 @@ class WavePlanner:
             supporters = tuple(addr for net, addr in witnesses if net != network)
             if len(supporters) < NETWORKS - 1:
                 continue
-            score, reasons = fast_score(self.settings['weights'],
-                                       domain_matches(row.get('host'), self.settings['pcdn_domains']))
-            threshold = score >= self.settings['threshold']
-            yield dict(row, group=row['cohort'], ct_id=cur.ct, score=score, device_score=score, reasons=reasons,
-                       decision='block' if threshold and self.settings['mode'] == 'auto' else 'observe',
-                       threshold_met=threshold, wait_seconds=0, last_observed=now,
-                       upload=sent, download=received, latest_upload_bytes=cur.latest,
-                       connection_upload_bytes=up, connection_download_bytes=down,
-                       evidence_source='conntrack_fast', aggregation='cross_port', detection_path=PATH,
+            candidate = fast_candidate(self.settings, row, cur.ct, now, cur.counters)
+            yield dict(candidate, upload=sent, download=received, latest_upload_bytes=cur.latest,
+                       detection_path=PATH,
                        threshold_basis='wave_continuation' if handoff else 'wave_growth',
                        anchor_lease=group.anchor if handoff else None, required_upload_bytes=MIN_GROWTH,
                        upload_observations=len(progress),

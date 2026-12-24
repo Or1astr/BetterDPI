@@ -139,6 +139,12 @@ class WaveTests(unittest.TestCase):
                     calls.append(1)
                     return reason != 'queue' or len(calls) <= len(rows) + 1
                 self.assertFalse(fw.install_wave(rows, 120, now, valid))
+                if reason == 'invalid_id':
+                    self.assertEqual(fw.failed_member, bad['id'])
+                    self.assertEqual(fw.install_outcome, 'connection_replaced')
+                    self.assertFalse(fw.install_wave(rows,120,now,lambda:False))
+                    self.assertIsNone(fw.failed_member)
+                    self.assertEqual(fw.install_outcome, 'batch_invalidated')
                 self.assertFalse(fw.leases or wire.nft.elements)
                 self.assertEqual(wire.tx, 0)
 

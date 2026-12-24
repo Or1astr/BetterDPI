@@ -353,6 +353,8 @@ def compact_schema(db):
         first_bucket INTEGER NOT NULL,last_bucket INTEGER NOT NULL) WITHOUT ROWID''')
     from netify_wan import create_schema as create_wan_schema
     create_wan_schema(db)
+    from netify_report import install_revision
+    install_revision(db)
     db.execute('PRAGMA user_version=5')
     db.commit()
     if changed or db.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
@@ -458,24 +460,26 @@ class HourlyWriter:
         return identity
 
 
-def correct_hourly(db, row, upload=0, flows=0):
-    """Subtract a late proxy correction only from a still-retained row.
+def correct_hourly(db, row, upload=0, flows=0, *, download=0, remove_empty=False):
+    """Subtract a known contribution only from a still-retained row.
 
     Unlike record_hourly, this never inserts dimensions or resurrects an hour
     deleted by retention. A present row with insufficient counters indicates a
     duplicate/invalid correction, which must not silently create negative data.
     """
     if len(row) != 6 or any(isinstance(value, bool) or not isinstance(value, int)
-                           or value < 0 for value in (upload, flows)):
+                           or value < 0 for value in (upload, download, flows)):
         raise ValueError('Invalid hourly correction')
     where = '''bucket=? AND device_id=(SELECT id FROM traffic_devices WHERE mac=? AND ip=?)
         AND app_id=(SELECT id FROM traffic_apps WHERE value=?)
         AND protocol_id=(SELECT id FROM traffic_protocols WHERE value=?)
         AND host_id=(SELECT id FROM traffic_hosts WHERE lookup_hash=netify_host_key(?) AND value=?)'''
     key = (*row, row[-1])
-    changed = db.execute('UPDATE hourly_data SET upload=upload-?,flows=flows-? WHERE ' +
-                         where + ' AND upload>=? AND flows>=?',
-                         (upload, flows, *key, upload, flows)).rowcount
+    changed = db.execute('UPDATE hourly_data SET upload=upload-?,download=download-?,flows=flows-? WHERE ' +
+                         where + ' AND upload>=? AND download>=? AND flows>=?',
+                         (upload, download, flows, *key, upload, download, flows)).rowcount
+    if changed and remove_empty:
+        db.execute('DELETE FROM hourly_data WHERE ' + where + ' AND upload=0 AND download=0 AND flows=0', key)
     if not changed and db.execute('SELECT 1 FROM hourly_data WHERE ' + where, key).fetchone():
         raise sqlite3.IntegrityError('Hourly correction exceeds retained counters')
     return bool(changed)
@@ -575,14 +579,6 @@ class StoragePolicy:
         finally:
             self.db.execute('PRAGMA busy_timeout=%d' % timeout)
 
-    def release_archive_classifier(self):
-        if self._archive_classifier is not None:
-            # The LRU wraps a bound method, creating a self-reference. Break
-            # it so a router releases the rule dictionary immediately instead
-            # of waiting for cyclic garbage collection after each hourly job.
-            del self._archive_classifier._classify_domain
-            self._archive_classifier = None
-
     def tick(self, now, settings):
         """The collector calls this after committing its three-second batch."""
         limit = settings['max_storage_mib']
@@ -638,13 +634,10 @@ class StoragePolicy:
                 (*bounds, ARCHIVE_BATCH_SIZE)).fetchall()
             if rows and self._archive_classifier is None:
                 from netify_classify import Classifier
-                self._archive_classifier = Classifier()
-                # The collector does not need the query process's large cache.
-                self._archive_classifier._classify_domain = lru_cache(maxsize=256)(
-                    self._archive_classifier._classify_domain.__wrapped__)
+                self._archive_classifier = Classifier(cache_size=256, evidence=False)
             classifier = self._archive_classifier
             if rows and classifier.error:
-                self.release_archive_classifier()  # Retry after the rules file is repaired.
+                self._archive_classifier = None  # Retry after the rules file is repaired.
                 raise ArchiveRulesError('History compaction requires readable classification rules: ' + classifier.error)
             processed = 0
             for bucket, device, native, protocol, host, up, down, flows, app, proto, domain in rows:
@@ -664,10 +657,6 @@ class StoragePolicy:
                 apps.add(native)
                 hosts.add(host)
                 processed += 1
-                # Domain samples are deliberately not retained in the archive.
-                classifier.app_sources.clear()
-                classifier.app_evidence.clear()
-                classifier.evidence_truncated.clear()
                 if time.monotonic() >= deadline:
                     break
             # The archive keeps device and protocol IDs. Only these two sets
@@ -726,7 +715,7 @@ class StoragePolicy:
         if buckets:
             self.cleanup_pending = True
         if not pending:
-            self.release_archive_classifier()
+            self._archive_classifier = None
         return processed
 
     def maintain(self, *, limit=None):

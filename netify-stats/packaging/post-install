@@ -5,14 +5,30 @@ ns_service="$ns_root/etc/init.d/netify-stats"
 
 # Read the saved target without changing Netify's own settings or services.
 # Code 3 means intentionally disabled; code 4 means prerequisites are missing.
-"$ns_root/usr/bin/python3" - "$ns_root" <<'PY'
+"$ns_root/usr/bin/python3" -B - "$ns_root" <<'PY'
 import configparser
 import re
 import sys
 from pathlib import Path
 
 root = sys.argv[1]
-sys.path.insert(0, root + '/usr/lib/netify-stats')
+library = Path(root + '/usr/lib/netify-stats')
+# Reproducible packages can give two same-size revisions the same mtime.
+# Python -B prevents writes but still imports matching old bytecode. Remove
+# only this interpreter's caches for installed modules before the first import.
+for directory in (library, library / 'anti_pcdn'):
+    cache = directory / '__pycache__'
+    if directory.is_symlink() or cache.is_symlink():
+        raise RuntimeError('Unexpected package cache location')
+    if not cache.is_dir():
+        continue
+    for source in directory.glob('*.py'):
+        if directory == library and not (source.name.startswith('netify_') or source.name == 'betterdpi_files.py'):
+            continue
+        for suffix in ('', '.opt-1', '.opt-2'):
+            pyc = cache / (source.stem + '.' + sys.implementation.cache_tag + suffix + '.pyc')
+            pyc.unlink(missing_ok=True)
+sys.path.insert(0, str(library))
 import netify_storage
 if root:
     netify_storage.CONFIG_PATH = root + '/etc/netify-stats.json'

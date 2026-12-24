@@ -1,5 +1,6 @@
 """Domain attribution for reporting only; never overwrites native DPI records."""
-from functools import lru_cache
+from functools import lru_cache, partial
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -16,6 +17,23 @@ PROTOCOL_NAMES = {
     'tls': 'TLS / encrypted traffic', 'quic': 'QUIC', 'dns': 'DNS',
     'http': 'HTTP / web', 'stun': 'STUN / NAT traversal',
     'bittorrent': 'BitTorrent / P2P', 'ssh': 'SSH / remote access',
+    'rtp': 'RTP / RTCP',
+    'stream': 'RTSP / RTMP',
+    'icmp': 'ICMP / ICMPv6',
+    'mqtt': 'MQTT',
+    'sip': 'SIP',
+    'dtls': 'DTLS',
+    'proxy': 'HTTP proxy / SOCKS',
+    'applepush': 'Apple Push',
+    'qq': 'QQ protocol',
+    'xiaomi': 'Xiaomi protocol',
+    'skype': 'Skype / Teams',
+    'remote': 'RDP / VNC',
+    'xmpp': 'XMPP',
+    'dhcp': 'DHCP',
+    'ntp': 'NTP',
+    'coap': 'CoAP',
+    'webrtc': 'WebRTC',
     'vpn': 'VPN protocol', 'tcp': 'TCP', 'udp': 'UDP',
 }
 PROTOCOL_ALIASES = {
@@ -26,8 +44,24 @@ PROTOCOL_ALIASES = {
     'dns': ('dns', 'mdns', 'dnscrypt', 'doh', 'dot', 'doq',
             'dns-over-https', 'dns over https', 'dns-over-tls', 'dns over tls',
             'dns-over-quic', 'dns over quic'),
-    'http': ('http', 'http/1.0', 'http/1.1', 'http/2', 'http2',
-             'http_connect', 'http_proxy', 'http connect', 'http proxy'),
+    'rtp': ('rtp', 'rtcp', 'srtp', 'srtcp', 'rtp/rtcp', 'rtp/avp'),
+    'stream': ('rtsp', 'rtmp', 'rtmps'),
+    'icmp': ('icmp', 'icmpv6', 'icmp6'),
+    'mqtt': ('mqtt', 'mqtt/s', 'mqtts'),
+    'sip': ('sip', 'sips', 'sip/tls'),
+    'dtls': ('dtls', 'dtlsv1.2', 'dtlsv1.3'),
+    'proxy': ('http/proxy', 'http_proxy', 'http proxy', 'http_connect', 'http connect', 'socks', 'socks4', 'socks5'),
+    'applepush': ('apple/push', 'apple push', 'apns'),
+    'qq': ('qq',),
+    'xiaomi': ('xiaomi',),
+    'skype': ('skype/teams',),
+    'remote': ('rdp', 'vnc'),
+    'xmpp': ('xmpp', 'xmpp/s'),
+    'dhcp': ('dhcp', 'dhcpv6', 'dhcp6'),
+    'ntp': ('ntp',),
+    'coap': ('coap', 'coaps'),
+    'webrtc': ('webrtc', 'dtls/srtp'),
+    'http': ('http', 'http/s', 'http/1.0', 'http/1.1', 'http/2', 'http2'),
     'stun': ('stun',),
     'bittorrent': ('bittorrent', 'bittorrent dht', 'bittorrent_dht'),
     'ssh': ('ssh',),
@@ -39,17 +73,38 @@ PROTOCOL_ALIASES = {
 PROTOCOL_LOOKUP = {alias: category for category, aliases in PROTOCOL_ALIASES.items()
                    for alias in aliases}
 PROTOCOL_KEYS = {category: 'protocol:' + category for category in PROTOCOL_NAMES}
-# These suffixes identify shared hosting/CDN infrastructure, not its tenants.
-# Check only rules already tagged with that provider; a more specific service
-# rule (for example a named video CDN endpoint) retains its own application.
-SHARED_PROVIDERS = {
-    'aws': ('AWS', ('amazonaws.com', 'cloudfront.net')),
-    'cloudflare': ('Cloudflare', ('workers.dev', 'pages.dev', 'r2.dev', 'cloudflare.net')),
-    'azure': ('Azure', ('azurewebsites.net', 'azureedge.net', 'azurefd.net', 'cloudapp.net', 'blob.core.windows.net')),
-    'akamai': ('Akamai', ('akamaized.net', 'edgekey.net', 'edgesuite.net')),
-    'qcloud': ('Tencent Cloud', ('myqcloud.com',)),
-    'google': ('Google infrastructure', ('appspot.com', 'googleapis.com')),
+# A generic provider tag is sufficient to identify infrastructure only.
+# Other organizations also run shared services on a subset of their domains.
+CLOUD_PROVIDERS = {
+    'aws': 'AWS', 'akamai': 'Akamai', 'azure': 'Azure', 'cloudflare': 'Cloudflare',
+    'fastly': 'Fastly', 'qcloud': 'Tencent Cloud', 'aliyun': 'Alibaba Cloud',
+    'huaweicloud': 'Huawei Cloud', 'volcengine': 'Volcengine', 'cdn77': 'CDN77',
+    'cloudinary': 'Cloudinary', 'baishancloud': 'BaishanCloud', 'ucloud': 'UCloud',
+    'qingcloud': 'QingCloud', 'jsdelivr': 'jsDelivr',
 }
+SHARED_SUFFIXES = {
+    'baidu': ('bcebos.com',), 'chinamobile': ('cmecloud.cn', '3gppnetwork.org'),
+    'google': ('appspot.com', 'googleapis.com'),
+}
+PROVIDER_NAMES = dict(CLOUD_PROVIDERS, baidu='Baidu Cloud', chinamobile='China Mobile',
+                      google='Google infrastructure')
+ORGANIZATIONS = frozenset({'tencent', 'bytedance', 'apple', 'huawei', 'xiaomi',
+                           'alibaba', 'baidu', 'microsoft', 'google', 'honor'})
+NATIVE_PROVIDERS = {'netify.' + tag: tag for tag in CLOUD_PROVIDERS}
+NATIVE_PROVIDERS.update({'netify.amazon-cloudfront': 'aws', 'netify.amazon-aws': 'aws',
+                         'netify.tencent-cloud': 'qcloud', 'netify.alibaba-cloud': 'aliyun'})
+# Only explicit equivalents merge. Preserve unrelated services such as Apple
+# Mail and iCloud Private Relay, even when they contact iCloud domains.
+REPORT_IDS = {'community:alibabacloud': 'infrastructure:aliyun',
+              'community:cloudflare-cn': 'infrastructure:cloudflare',
+              'netify.apple-icloud': 'community:icloud', 'netify.apple-itunes': 'community:itunes',
+              'netify.ntp': 'protocol:ntp', 'netify.reverse-dns': 'protocol:dns'}
+REPORT_IDS.update({key: 'infrastructure:' + tag for key, tag in NATIVE_PROVIDERS.items()})
+REPORT_IDS.update({'community:' + tag: 'infrastructure:' + tag for tag in CLOUD_PROVIDERS})
+REPORT_IDS.update({prefix + tag: 'organization:' + tag for tag in ORGANIZATIONS
+                   for prefix in ('netify.', 'community:')})
+WECHAT_DOMAINS = ('weixin.qq.com', 'wx.qq.com', 'wechat.com', 'weixin.com', 'servicewechat.com')
+
 # Translation identifiers are presentation metadata, not replacements for the
 # original community labels or the stable application IDs stored in history.
 APP_NAME_MSGIDS = {
@@ -59,8 +114,88 @@ APP_NAME_MSGIDS = {
 }
 
 
+def native_rank(value):
+    if value.strip().casefold() in ('', 'unknown', 'unclassified'):
+        return 0
+    key = REPORT_IDS.get(value, value)
+    return 1 if key.startswith(('infrastructure:', 'organization:', 'protocol:')) else 2
+
+
+def protocol_rank(value):
+    """Retain tunnel evidence even if a later update names its transport."""
+    key = value.strip().casefold()
+    if key in ('', 'unknown', 'unclassified'):
+        return 0
+    if key in ('tcp', 'udp'):
+        return 1
+    return 3 if PROTOCOL_LOOKUP.get(key) == 'vpn' else 2
+
+
+def valid_domain(host):
+    return (len(host) <= 253 and HOST_NAME.fullmatch(host) is not None
+            and not host.rsplit('.', 1)[1].isdecimal()
+            and all(len(label) <= 63 and not label.startswith('-') and not label.endswith('-')
+                    for label in host.split('.')))
+
+
+def normalized_domain(host):
+    if not isinstance(host, str):
+        return ''
+    value = host.strip().lower().removesuffix('.')
+    return value if valid_domain(value) else ''
+
+
+def host_issue(host):
+    if host is None:
+        return 'missing_host'
+    if not isinstance(host, str):
+        return 'invalid_host'
+    value = host.strip().lower().removesuffix('.')
+    if value in ('', 'unknown'):
+        return 'missing_host'
+    if ':' in value or IPV4_LITERAL.fullmatch(value):
+        try:
+            socket.inet_pton(socket.AF_INET6 if ':' in value else socket.AF_INET, value)
+            return 'ip_literal'
+        except (OSError, ValueError):
+            pass
+    return 'invalid_host'
+
+
+def match_domain(rules, host):
+    section, matched = 'exact', host
+    candidates = rules['exact'].get(host)
+    if candidates is None:
+        section = 'suffix'
+        labels = host.split('.')
+        for offset in range(len(labels)-1):
+            matched = '.'.join(labels[offset:])
+            candidates = rules['suffix'].get(matched)
+            if candidates is not None:
+                break
+    if candidates:
+        source = rules.get('rule_sources', {}).get(section, {}).get(
+            matched, rules.get('default_rule_source', 'dlc'))
+        if len(candidates) == 1:
+            tag = candidates[0]
+            if tag == 'tencent' and section == 'suffix':
+                for suffix in WECHAT_DOMAINS:
+                    if (matched == suffix or suffix.endswith('.' + matched)) and (
+                            host == suffix or host.endswith('.' + suffix)):
+                        return 'community:wechat', 'BetterDPI', 'suffix', suffix
+            if any(matched == suffix or matched.endswith('.' + suffix)
+                   for suffix in SHARED_SUFFIXES.get(tag, ())):
+                return 'infrastructure:' + candidates[0], source, section, matched
+            key = 'community:' + tag
+            return REPORT_IDS.get(key, key), source, section, matched
+        return 'domain:' + host, None, section, matched
+    # Keep cache values small: explanations are built only for the bounded
+    # community samples or visible domain rows, never every cached hostname.
+    return 'domain:' + host, None, None, None
+
+
 class Classifier:
-    def __init__(self, path=RULE_PATH):
+    def __init__(self, path=RULE_PATH, *, cache_size=32768, evidence=True):
         self.error = ''
         self.app_sources = {}
         # Only community applications and the shared Unknown group need stored
@@ -68,12 +203,13 @@ class Classifier:
         # without retaining another object for every observed hostname.
         self.app_evidence = {}
         self.evidence_truncated = set()
-        self._last_unresolved = (None, None)
-        self._last_raw_host = None
-        self._fallbacks = {}
+        self.evidence = evidence
+        self._fallbacks = set()
         self.rules = {'exact': {}, 'suffix': {}, 'labels': {}, 'revision': ''}
         try:
-            rules = json.loads(Path(path).read_text())
+            raw = Path(path).read_bytes()
+            self.rules_digest = hashlib.sha256(raw).hexdigest()
+            rules = json.loads(raw)
             if not isinstance(rules, dict) or rules.get('schema') != 1 or not all(isinstance(rules.get(k), dict) for k in ('exact', 'suffix', 'labels')):
                 raise ValueError('unsupported community rule format')
             if any(not isinstance(v, list) or not v or not all(isinstance(tag, str) and tag for tag in v)
@@ -98,74 +234,80 @@ class Classifier:
             self.rules = rules
         except (OSError, ValueError) as exc:
             self.error = str(exc)
-        # Per-instance cache avoids retaining old rule sets between API calls.
-        # Native labels and IP literals need no rule lookup. Keeping only
-        # normalized domains avoids retaining thousands of unrelated IP keys.
-        self._classify_domain = lru_cache(maxsize=32768)(self._classify_domain)
+        # Bind only the rules, so releasing the classifier also releases the
+        # cache immediately without a cycle through a bound method.
+        self._classify_domain = lru_cache(maxsize=cache_size)(partial(match_domain, self.rules))
 
-    def classify(self, native, host, protocol=''):
-        # The endpoint domain/provider is not the traffic's inner destination.
-        # Only an explicitly observed VPN protocol takes this path, never a
-        # port number, interface name, TLS, QUIC, or a bandwidth discrepancy.
-        if isinstance(protocol, str) and len(protocol) <= 128 and PROTOCOL_LOOKUP.get(protocol.strip().casefold()) == 'vpn':
-            return self._unresolved('vpn_tunnel', protocol)
-        if native not in ('Unknown', 'Unclassified', '', None) and isinstance(native, str) and native.strip().lower() not in ('', 'unknown', 'unclassified'):
-            return native
-        if host is not None and host == self._last_raw_host:
-            return self._unresolved(self._last_unresolved[1], protocol)
-        if host is not None and not isinstance(host, str):
-            return self._unresolved('invalid_host', protocol)
-        raw_host = host
-        host = (host or '').strip().lower().rstrip('.')
-        # Query groups adjacent protocol variants of the same host. Retain just
-        # one validation result, not an additional cache of all IP addresses.
-        if host == self._last_unresolved[0]:
-            return self._unresolved(self._last_unresolved[1], protocol)
-        # Set only on bounded strings and clear it for domain lookups below.
-        self._last_raw_host = raw_host if raw_host is not None and len(raw_host) <= 253 else None
-        if not host or host == 'unknown':
-            return self._unresolved('missing_host', protocol, host)
-        if ':' in host:
-            try:
-                socket.inet_pton(socket.AF_INET6, host)
-                return self._unresolved('ip_literal', protocol, host)
-            except (OSError, ValueError):
-                return self._unresolved('invalid_host', protocol, host)
-        if '.' not in host or len(host) > 253:
-            return self._unresolved('invalid_host', protocol, host)
-        # Some platforms' inet_pton accept leading zeroes; reject those first
-        # to keep the same strict IPv4 semantics on macOS and OpenWrt.
-        if IPV4_LITERAL.fullmatch(host):
-            try:
-                socket.inet_pton(socket.AF_INET, host)
-                return self._unresolved('ip_literal', protocol, host)
-            except OSError:
-                pass
-        if not HOST_NAME.fullmatch(host):
-            return self._unresolved('invalid_host', protocol, host)
-        self._last_raw_host = None
-        app, source, section, matched = self._classify_domain(host)
-        if source:
-            self.app_sources.setdefault(app, set()).add(source)
-            reason = 'infrastructure' if app.startswith('infrastructure:') else 'community'
-            self._remember_evidence(app, reason, section, matched, source)
-        return app
+    def export_evidence(self):
+        return ({app: sorted(names) for app, names in self.app_sources.items()},
+                {app: list(samples.items()) for app, samples in self.app_evidence.items()},
+                sorted(self.evidence_truncated))
 
-    def _unresolved(self, reason, protocol, host=None):
-        if host is not None and len(host) <= 253:
-            self._last_unresolved = (host, reason)
-        key = (reason, protocol if isinstance(protocol, str) and len(protocol) <= 128 else '')
-        previous = self._fallbacks.get(key)
-        if previous is not None:
-            return previous
-        observed = protocol.strip() if isinstance(protocol, str) else ''
-        category = PROTOCOL_LOOKUP.get(observed.casefold()) if len(observed) <= 128 else None
-        app = PROTOCOL_KEYS.get(category, 'Unknown')
-        self._remember_evidence(app, reason)
-        if category:
-            self._remember_evidence(app, 'protocol', observed_protocol=observed, category=category)
-        if len(self._fallbacks) < 64:
-            self._fallbacks[key] = app
+    def restore_evidence(self, evidence):
+        sources, samples, truncated = evidence
+        restored = {app: {tuple(key): value for key, value in entries}
+                    for app, entries in samples.items()}
+        self.app_sources = {app: set(names) for app, names in sources.items()}
+        self.app_evidence = restored
+        self.evidence_truncated = set(truncated)
+
+    def report_id(self, key):
+        canonical = REPORT_IDS.get(key, key)
+        if self.evidence and canonical != key and key.startswith('netify.'):
+            self.app_sources.setdefault(canonical, set()).add('Netify')
+            self._remember_evidence(canonical, 'native_label')
+        return canonical
+
+    def classify(self, native, host, protocol='', accept=None):
+        """Resolve once. Only selected report rows contribute explanations."""
+        observed = protocol.strip() if isinstance(protocol, str) and len(protocol) <= 128 else ''
+        category = PROTOCOL_LOOKUP.get(observed.casefold())
+        has_native = isinstance(native, str) and native.strip().casefold() not in ('', 'unknown', 'unclassified')
+        rule = reason = None
+        if category == 'vpn':
+            # An endpoint identifies the tunnel, not its inner destination.
+            reason = 'vpn_tunnel'
+        elif has_native:
+            # Only a specific, unambiguous service can refine a generic provider.
+            if native in NATIVE_PROVIDERS or native == 'netify.tencent':
+                domain = normalized_domain(host)
+                if domain:
+                    candidate = self._classify_domain(domain)
+                    if candidate[0].startswith('community:') and (
+                            native in NATIVE_PROVIDERS or candidate[0] == 'community:wechat'):
+                        rule = candidate
+        else:
+            domain = normalized_domain(host)
+            if domain:
+                rule = self._classify_domain(domain)
+            else:
+                reason = host_issue(host)
+
+        if rule:
+            app, source, section, matched = rule
+        elif reason:
+            app = PROTOCOL_KEYS.get(category, 'Unknown')
+        else:
+            app = REPORT_IDS.get(native, native)
+
+        if accept is not None and not accept(app, host):
+            return None
+        if not self.evidence:
+            return app
+        if rule:
+            if source:
+                self.app_sources.setdefault(app, set()).add(source)
+                self._remember_evidence(app, app.partition(':')[0], section, matched, source)
+        elif reason:
+            key = reason, observed
+            if key not in self._fallbacks:
+                self._remember_evidence(app, reason)
+                if category:
+                    self._remember_evidence(app, 'protocol', observed_protocol=observed, category=category)
+                if len(self._fallbacks) < 64:
+                    self._fallbacks.add(key)
+        elif app != native:
+            self.report_id(native)
         return app
 
     def _remember_evidence(self, app, reason, section='', matched='', source='',
@@ -190,30 +332,6 @@ class Classifier:
                 del samples[largest]
                 samples[key] = evidence()
 
-    def _classify_domain(self, host):
-        section, matched = 'exact', host
-        candidates = self.rules['exact'].get(host)
-        if candidates is None:
-            section = 'suffix'
-            labels = host.split('.')
-            for offset in range(len(labels)-1):
-                matched = '.'.join(labels[offset:])
-                candidates = self.rules['suffix'].get(matched)
-                if candidates is not None:
-                    break
-        if candidates:
-            source = self.rules.get('rule_sources', {}).get(section, {}).get(
-                matched, self.rules.get('default_rule_source', 'dlc'))
-            if len(candidates) == 1:
-                provider = SHARED_PROVIDERS.get(candidates[0])
-                if provider and any(matched == suffix or matched.endswith('.' + suffix) for suffix in provider[1]):
-                    return 'infrastructure:' + candidates[0], source, section, matched
-                return 'community:' + candidates[0], source, section, matched
-            return 'domain:' + host, None, section, matched
-        # Keep cache values small: explanations are built only for the bounded
-        # community samples or visible domain rows, never every cached hostname.
-        return 'domain:' + host, None, None, None
-
     def _rule_evidence(self, section, matched, reason):
         source = self.rules.get('rule_sources', {}).get(section, {}).get(
             matched, self.rules.get('default_rule_source', 'dlc'))
@@ -226,16 +344,25 @@ class Classifier:
                             candidate_count=len(candidates))
         return evidence
 
+    def _source_names(self, key):
+        names = {item['id']: item['name'] for item in self.rules.get('sources', [])}
+        return [names.get(src, src) for src in sorted(self.app_sources.get(key, ()))]
+
     def describe(self, key):
         if key == 'archive:domain':
             return 'Historical domain traffic', '仅识别域名（明细已归档）'
         if key.startswith('infrastructure:'):
-            return SHARED_PROVIDERS[key.split(':', 1)[1]][0], '基础设施归属，应用未识别'
+            tag = key.split(':', 1)[1]
+            return PROVIDER_NAMES.get(tag, tag), '基础设施归属，应用未识别'
+        if key.startswith('organization:'):
+            tag = key.split(':', 1)[1]
+            return self.rules['labels'].get(tag, tag), '仅识别厂商，应用未识别'
         if key.startswith('community:'):
             tag = key.split(':', 1)[1]
-            names = {source['id']: source['name'] for source in self.rules.get('sources', [])}
-            actual = [names.get(source, source) for source in sorted(self.app_sources.get(key, ()))]
-            detail = '社区域名规则' + ('（' + ' / '.join(actual) + '）' if actual else '')
+            actual = self._source_names(key)
+            detail = '服务归属' if 'Netify' in actual or not actual else '社区域名规则'
+            if actual:
+                detail += '（' + ' / '.join(actual) + '）'
             return self.rules['labels'].get(tag, tag), detail
         if key.startswith('domain:'):
             return key.split(':', 1)[1], '仅识别域名'
@@ -249,7 +376,7 @@ class Classifier:
     def identification_level(key):
         if key == 'Unknown':
             return 'unknown'
-        if key == 'archive:domain' or key.startswith(('domain:', 'infrastructure:')):
+        if key == 'archive:domain' or key.startswith(('domain:', 'infrastructure:', 'organization:')):
             return 'domain'
         if key.startswith('protocol:'):
             return 'protocol'
@@ -264,17 +391,14 @@ class Classifier:
         if key == 'archive:domain':
             result = {'name_i18n': 'Historical domain traffic',
                       'source_type': 'archived_domain', 'source_names': []}
-        elif key.startswith('community:'):
-            tag = key.split(':', 1)[1]
-            names = {source['id']: source['name'] for source in self.rules.get('sources', [])}
-            result = {'name_i18n': APP_NAME_MSGIDS.get(tag, ''),
-                      'source_type': 'community',
-                      'source_names': [names.get(source, source)
-                                       for source in sorted(self.app_sources.get(key, ()))]}
-        elif key.startswith('infrastructure:'):
-            names = {source['id']: source['name'] for source in self.rules.get('sources', [])}
-            result = {'name_i18n': '', 'source_type': 'infrastructure',
-                      'source_names': [names.get(source, source) for source in sorted(self.app_sources.get(key, ()))]}
+        elif key.startswith(('community:', 'organization:', 'infrastructure:')):
+            kind, tag = key.split(':', 1)
+            actual = self._source_names(key)
+            if kind == 'community' and ('Netify' in actual or (
+                    not actual and tag in ('icloud', 'itunes'))):
+                kind = 'service'
+            result = {'name_i18n': APP_NAME_MSGIDS.get(tag, '') if kind != 'infrastructure' else '',
+                      'source_type': kind, 'source_names': actual}
         elif key.startswith('domain:'):
             result = {'name_i18n': '', 'source_type': 'domain', 'source_names': []}
         elif key.startswith('protocol:'):
@@ -305,6 +429,7 @@ class Classifier:
             'native': 'native_app', 'community': 'community_rule',
             'protocol': 'protocol_fallback', 'unknown': 'insufficient_metadata',
             'infrastructure': 'shared_infrastructure',
+            'organization': 'organization_only', 'service': 'service_label',
             'archived_domain': 'archived_domain',
         }.get(result['source_type'], evidence[0]['reason'] if evidence else 'unmatched_domain')
         return result

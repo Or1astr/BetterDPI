@@ -1,6 +1,7 @@
 """Lifecycle hooks run only against rewritten temporary copies and fake services."""
 import json
 import os
+import py_compile
 import shlex
 import shutil
 import subprocess
@@ -73,6 +74,36 @@ class LifecycleTests(unittest.TestCase):
                                        'netify-stats start', 'rpcd restart'])
         self.assertEqual(before, (self.config.read_bytes(), self.engine.read_bytes(), self.history.read_bytes()))
         self.assertIn('socket is not ready', result.stderr)
+
+    def test_same_size_same_timestamp_upgrade_uses_new_modules_on_first_import(self):
+        lib = self.root / 'usr/lib/netify-stats'
+        (lib / 'anti_pcdn').mkdir()
+        (lib / 'anti_pcdn/__init__.py').write_text('')
+        sources = {
+            lib / 'netify_storage.py': ('from anti_pcdn.fast import PATCH\n'
+                                        'def read_enabled(): return PATCH == 4 and VALUE\nVALUE = 0\n'),
+            lib / 'anti_pcdn/fast.py': 'PATCH = 3\n',
+        }
+        for path, old in sources.items():
+            path.write_text(old)
+            os.utime(path, (100, 100))
+            py_compile.compile(str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            path.write_text(old.replace('VALUE = 0', 'VALUE = 1').replace('PATCH = 3', 'PATCH = 4'))
+            os.utime(path, (100, 100))
+        other = lib / '__pycache__' / ('foreign.' + sys.implementation.cache_tag + '.pyc')
+        other.write_bytes(b'unrelated')
+        result = self.run_script('packaging/post-install')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('netify-stats start', self.calls())
+        self.assertEqual(other.read_bytes(), b'unrelated')
+
+    def test_upgrade_will_not_follow_linked_bytecode_directory(self):
+        cache = self.root / 'usr/lib/netify-stats/__pycache__'
+        cache.symlink_to(self.history.parent, target_is_directory=True)
+        result = self.run_script('packaging/post-install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls())
+        self.assertEqual(self.history.read_bytes(), b'preserved history')
 
     def test_disabled_install_keeps_autostart_off_even_without_engine_config(self):
         self.config.write_text('{"enabled":false,"max_storage_mib":16}')

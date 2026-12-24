@@ -21,7 +21,22 @@ const chinese = /[\u3400-\u9fff]/u;
  const keys = [...source.matchAll(/_\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)/g)]
   .map(match => match[1].startsWith('"') ? JSON.parse(match[1]) : JSON.parse('"' + match[1].slice(1, -1).replace(/\\'/g, "'").replace(/"/g, '\\"') + '"'));
  assert(keys.length > 50, 'The UI must use LuCI gettext for its fixed text');
- const menuTitle = menu['admin/status/netify-stats'].title;
+ const anti = JSON.parse(fs.readFileSync(path.join(__dirname,'anti-pcdn-menu.json'),'utf8'));
+ const parent = 'admin/status/betterdpi';
+ const combined = {...menu, ...anti};
+ assert.equal(menu[parent].title,'BetterDPI');
+ assert.equal(menu[parent].action.type,'firstchild');
+ assert.equal(menu[parent].action.preferred,'traffic');
+ for(const [child,old,acl] of [['traffic','netify-stats','luci-app-netify-stats'],['anti-pcdn','anti-pcdn','luci-app-betterdpi-anti-pcdn']]) {
+  const page=combined[parent+'/'+child], alias=combined['admin/status/'+old];
+  assert.deepEqual(page.action,{type:'view',path:'status/'+old});
+  assert.deepEqual(page.depends.acl,[acl]);
+  assert(!alias.title);
+  assert.deepEqual(alias.action,{type:'alias',path:parent+'/'+child});
+  assert.deepEqual(alias.depends,page.depends);
+ }
+ const menuTitle = menu[parent+'/traffic'].title;
+ keys.push(menu[parent].title,anti[parent+'/anti-pcdn'].title);
  assert(!chinese.test(menuTitle), 'The LuCI menu needs an English translation key');
  keys.push(menuTitle);
  for (const catalog of ['zh_Hans', 'zh_Hant']) {
@@ -46,7 +61,7 @@ const chinese = /[\u3400-\u9fff]/u;
    timeline: [{bucket: 1700000000, download: 100, upload: 30}],
    app_count: 11, device_count: 11};
   const {root, view} = setup(data, {}, {locale, DateClass: DateProbe});
-  assert.equal(text(root.querySelector('h2')), _(menuTitle));
+  assert.equal(text(root.querySelector('h2')), _('DPI Traffic Analysis'));
   assert.equal(text(root.querySelector('#ns-hours').children.find(node => node.attrs.value === '168')), _('Last 7 days'));
   assert(button(root, _('Confirm and save')), locale + ': interface confirmation button');
   assert(visible(root).includes(_('Interface traffic')));
@@ -58,7 +73,7 @@ const chinese = /[\u3400-\u9fff]/u;
   if (locale === 'zh-Hans') {
    assert(visible(root).includes('接口流量'));
    assert(button(root, '确定保存'));
-   assert(visible(root).includes('最近7天'));
+   assert(visible(root).includes('7 天'));
   }
 
   // Invalid settings, confirmation prompts, success, and rejected writes all
@@ -115,7 +130,7 @@ const chinese = /[\u3400-\u9fff]/u;
     devices: [{name: '家里的手机', download: 20}], hosts: [{name: '中文.example.test', download: 20}], download: 20}],
    devices: [{name: '家里的手机', ip: '192.0.2.1', mac: '02:00:00:00:00:01', download: 20}],
    device_choices: [{name: 'Download', mac: '02:00:00:00:00:01'}]};
-  const {root} = setup(data, {}, {locale});
+  const {root} = setup(data, {}, {locale,expanded:['custom']});
   assert.equal(text(root.querySelector('.ns-app-label').querySelector('strong')), '自定义应用 Download');
   assert.equal(text(root.querySelector('.ns-device-label').querySelector('strong')), '家里的手机');
   assert.equal(text(root.querySelector('#ns-device').children[1]), 'Download · 02:00:00:00:00:01');
@@ -143,7 +158,7 @@ const chinese = /[\u3400-\u9fff]/u;
   const evidence={...base(),app_count:1,applications:[{id:'domain:shared.example',name:'shared.example',source_type:'domain',
    classification_evidence:[{reason:'ambiguous',matched_domain:'shared.example',rule_type:'suffix',source_name:'DLC',candidates:['raw-app-a','raw-app-b'],candidate_count:4}],
    classification_evidence_truncated:true}]};
-  const proof=setup(evidence,{},{locale}).root.querySelector('.ns-classification');
+  const proof=setup(evidence,{},{locale,expanded:['domain:shared.example']}).root.querySelector('.ns-classification');
   assert(text(proof).includes(_('Classification details')));
   assert(text(proof).includes(_('The matching rule names multiple applications; no application was selected.')));
   assert(text(proof).includes(_('%s: %s').format(_('Domain suffix rule'),'shared.example')));
@@ -153,7 +168,7 @@ const chinese = /[\u3400-\u9fff]/u;
   assert(text(proof).includes(_('Showing a sample of matching rules.')));
   const reasons={...base(),app_count:1,applications:[{id:'Unknown',name:'Unknown',classification_evidence:[
    {reason:'ip_literal'},{reason:'missing_host'},{reason:'invalid_host'},{reason:'rules_unavailable'}]}]};
-  const reasonText=text(setup(reasons,{},{locale}).root.querySelector('.ns-classification'));
+  const reasonText=text(setup(reasons,{},{locale,expanded:['Unknown']}).root.querySelector('.ns-classification'));
   for (const key of ['Only an IP address is available.','No hostname is available.','The supplied hostname is not a valid domain.','Community rules are unavailable.']) assert(reasonText.includes(_(key)));
   if (locale==='en') assert(!chinese.test(text(proof)) && !chinese.test(reasonText));
  }

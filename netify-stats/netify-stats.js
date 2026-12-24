@@ -5,8 +5,9 @@
 'require poll';
 
 var PAGE_SIZE = 10;
-var callSummary = rpc.declare({ object: 'netify-stats', method: 'summary', params: [ 'hours', 'device', 'app_page', 'device_page', 'sort', 'direction', 'expanded', 'identification', 'search', 'application', 'trend' ], expect: { } });
+var callSummary = rpc.declare({ object: 'netify-stats', method: 'summary', params: [ 'hours', 'device', 'app_page', 'device_page', 'sort', 'direction', 'expanded', 'search', 'application', 'trend' ], expect: { } });
 var setStorage = rpc.declare({ object: 'netify-stats', method: 'set_storage', params: [ 'max_storage_mib' ], expect: { } });
+var clearHistory = rpc.declare({ object: 'netify-stats', method: 'clear_history', params: [ 'confirm' ], expect: { } });
 var setEnabled = rpc.declare({ object: 'netify-stats', method: 'set_enabled', params: [ 'enabled' ], expect: { } });
 var setInterface = rpc.declare({ object: 'netify-stats', method: 'set_interface', params: [ 'interface' ], expect: { } });
 var checkUpdate = rpc.declare({ object: 'netify-stats', method: 'check_update', params: [], expect: { } });
@@ -80,14 +81,16 @@ function displayDate(date) {
 	return date.toLocaleString(locale, { timeZoneName: 'short' });
 }
 
+function periodHours(value) {
+	var hours = Number(value);
+	return hours === 1 || hours === 24 ? hours : 168;
+}
+
 function periodName(hours) {
-	switch (Number(hours || 0)) {
-	case 0: return _("All retained records");
+	switch (periodHours(hours)) {
 	case 1: return _("Current hour");
-	case 5: return _("Last 5 hours");
 	case 24: return _("Last 24 hours");
-	case 168: return _("Last 7 days");
-	default: return _("%s hours").format(hours);
+	default: return _("Last 7 days");
 	}
 }
 
@@ -104,44 +107,23 @@ function timeSpan(start, end) {
 function reportPeriod(data) {
 	var span = timeSpan(data.range_start, data.range_end);
 	return E('div', { 'class': 'ns-hour-window' }, [
-		E('strong', {}, _("Totals and rankings") + ' · ' + periodName(data.hours)),
+		E('strong', {}, periodName(data.hours)),
 		span ? E('span', {}, span) : E('span'),
 		Number(data.hours) > 1 ? E('small', {}, _("Includes the current partial hour.")) : E('span')
 	]);
 }
 
 function applicationName(item) {
-	var known = {
-		"Unknown": _("Unknown destination"),
-		"community:douyin": _("Douyin"),
-		"community:wechat": _("WeChat"),
-		"community:tencent": _("Tencent"),
-		"community:bilibili": _("Bilibili"),
-		"community:huawei": _("Huawei"),
-		"community:xiaomi": _("Xiaomi"),
-		"community:jd": _("JD.com"),
-		"community:taobao": _("Taobao"),
-		"protocol:tls": _("TLS / encrypted traffic"),
-		"protocol:quic": _("QUIC"),
-		"protocol:dns": _("DNS"),
-		"protocol:http": _("HTTP / web"),
-		"protocol:stun": _("STUN / NAT traversal"),
-		"protocol:bittorrent": _("BitTorrent / P2P"),
-		"protocol:ssh": _("SSH / remote access"),
-		"protocol:vpn": _("VPN protocol"),
-		"protocol:tcp": _("TCP"),
-		"protocol:udp": _("UDP"),
-		"archive:domain": _("Historical domain traffic")
-	};
-	var name = Object.prototype.hasOwnProperty.call(known, item.id) ? known[item.id] : (item.name_i18n ? _(item.name_i18n) : esc(item.name));
-	if (item.source_type === 'infrastructure') return _("%s (infrastructure; application unidentified)").format(name);
-	return item.source_type === 'protocol' || String(item.id).startsWith('protocol:') ? _("%s (application unidentified)").format(name) : name;
+	// Only backend-supplied catalog keys are translated, never user data.
+	return item.name_i18n ? _(item.name_i18n) : esc(item.name);
 }
 
 function sourceLabel(item) {
-	var type = item.source_type || (item.id === 'Unknown' ? 'unknown' : String(item.id).startsWith('community:') ? 'community' : String(item.id).startsWith('domain:') ? 'domain' : String(item.id).startsWith('protocol:') ? 'protocol' : 'native');
+	var type = item.source_type;
 	var labels = {
 		native: _("Native Netify classification"),
+		service: _("Service attribution"),
+		organization: _("Organization only"),
 		community: _("Community domain rules"),
 		infrastructure: _("Shared infrastructure"),
 		domain: _("Domain only"),
@@ -156,6 +138,8 @@ function sourceLabel(item) {
 function classificationDetails(item) {
 	var explanations = {
 		native: _("Netify identified this application directly."),
+		native_label: _("Netify supplied a matching label."),
+		organization: _("The domain identifies an organization. The specific application remains unknown."),
 		protocol: _("Only the protocol is identified; the application remains unknown."),
 		vpn_tunnel: _("A VPN protocol was observed. Its endpoint does not identify the traffic inside the tunnel."),
 		community: _("A community domain rule supplied this classification."),
@@ -188,39 +172,6 @@ function classificationDetails(item) {
 			return E('div', { 'class': 'ns-evidence' }, children);
 		})),
 		item.classification_evidence_truncated ? E('p', {}, _("Showing a sample of matching rules.")) : E('span')
-	]);
-}
-
-function classificationCoverage(data) {
-	var coverage = data.classification_coverage;
-	// Older RPC versions have no breakdown. Never infer it from a ranked page.
-	if (!coverage) return E('span');
-	var groups = [
-		['application', _("Application identified")],
-		['domain', _("Domain or infrastructure only")],
-		['protocol', _("Protocol only")],
-		['unknown', _("Unidentified")]
-	];
-	var total = itemTotal(data.total || {}), sum = 0;
-	var valid = Number.isFinite(total) && total >= 0 && groups.every(function(group) {
-		var values = coverage[group[0]], amount = values && itemTotal(values);
-		if (!values || !Number.isFinite(amount) || amount < 0) return false;
-		group.push(amount); sum += amount; return true;
-	});
-	// Floating-point parsing of very large JSON byte counters can differ by a
-	// rounding unit. Inconsistent data must not turn into invented percentages.
-	valid = valid && Math.abs(sum-total) <= Math.max(1, total*Number.EPSILON*8);
-	return E('section', { 'class': 'ns-section ns-coverage' }, [
-		E('div', { 'class': 'ns-section-head' }, E('h3', {}, _("Traffic identification"))),
-		E('p', { 'class': 'ns-range' }, _("Download + upload for the selected time range, devices and traffic filters.")),
-		valid ? E('div', { 'class': 'ns-coverage-grid' }, groups.map(function(group) {
-			var share = total > 0 ? Math.max(0, Math.min(100, group[2]/total*100)) : 0;
-			return E('div', { 'class': 'ns-coverage-item ns-coverage-' + group[0] }, [
-				E('strong', {}, group[1]),
-				E('div', { 'class': 'ns-coverage-value' }, _("%s · %s%% of traffic").format(bytes(group[2]), share.toFixed(1))),
-				E('div', { 'class': 'ns-coverage-bar', 'aria-hidden': 'true' }, E('span', { 'style': 'width:' + share.toFixed(2) + '%' }))
-			]);
-		})) : E('p', {}, _("The identification breakdown is unavailable."))
 	]);
 }
 
@@ -354,10 +305,20 @@ function meterHealth(collector) {
 	]);
 }
 
-function wanPanel(data) {
+function wanPanel(data, view) {
+	var summary = E('summary', {}, _("Traffic reconciliation") + ' · ' + _("WAN evidence ledger"));
+	var attrs = { 'class': 'ns-section ns-wan-accounting', 'open': view.wanExpanded ? '' : null,
+		'toggle': function(ev) {
+			var open = ev.currentTarget.open;
+			if (open === !!view.wanExpanded) return;
+			view.wanExpanded = open;
+			if (open) return view.refresh();
+		} };
+	if (data.wan_interfaces === null)
+		return E('details', attrs, [summary, E('p', {}, _("Loading details…"))]);
 	var rows = data.wan_interfaces || [], status = data.collector && data.collector.wan || {};
-	return E('details', { 'class': 'ns-section ns-wan-accounting' }, [
-		E('summary', {}, _("Traffic reconciliation") + ' · ' + _("WAN evidence ledger")),
+	return E('details', attrs, [
+		summary,
 		ledgerTable(data),
 		E('p', {}, _("WAN observations are independent of device totals. They are never added to device traffic or tunnel counters. Interfaces are shown separately.")),
 		E('p', {}, _("Residual = interface counter minus WAN observation over the selected hour buckets. It may be negative; it is not VPN traffic or blocked traffic. Different start times, capture gaps and reporting delays remain unresolved.")),
@@ -431,6 +392,9 @@ function errorMessage(value) {
 	if (message.indexOf(prefix) === 0)
 		return _("Analysis setting could not be fully applied: %s").format(errorMessage(message.slice(prefix.length)));
 	var known = {
+		"History reset was not confirmed. Refresh and try again.": _("History reset was not confirmed. Refresh and try again."),
+		"Traffic history is busy. Refresh and try again.": _("Traffic history is busy. Refresh and try again."),
+		"Another update or settings operation is running.": _("Another update or settings operation is running. Refresh the status before trying again."),
 		"Capacity must be 0 (unlimited) or an integer from 4 to 4096 MiB": _("Capacity must be 0 (unlimited) or an integer from 4 to 4096 MiB"),
 		"Settings are being saved. Please try again.": _("Settings are being saved. Please try again."),
 		"Statistics migration verification failed; original data was preserved.": _("Statistics migration verification failed; original data was preserved."),
@@ -458,16 +422,6 @@ function storageLimitValue(data) {
 }
 
 function itemTotal(item) { return Number(item.upload || 0) + Number(item.download || 0); }
-
-function sorted(items, key, direction) {
-	items = (items || []).slice();
-	items.sort(function(a, b) {
-		var av = key === 'total' ? itemTotal(a) : Number(a[key] || 0);
-		var bv = key === 'total' ? itemTotal(b) : Number(b[key] || 0);
-		return direction === 'asc' ? av - bv : bv - av;
-	});
-	return items;
-}
 
 function stat(title, value, subtitle, cls) {
 	return E('div', { 'class': 'ns-stat ' + cls }, [
@@ -504,18 +458,21 @@ function applicationRows(items, page, expanded, refresh, focus, filtered) {
 	if (!items.length) return E('div', { 'class': 'ns-empty' }, filtered ? _("No traffic matches these filters.") : _("No data yet. Netify is identifying new connections."));
 	var offset = (page - 1) * PAGE_SIZE;
 	return E('div', { 'class': 'ns-app-list' }, items.map(function(item, localIndex) {
-		var hosts = sorted((item.hosts || []).filter(function(host) { return host.name && host.name.toLowerCase() !== 'unknown'; }), 'total', 'desc').slice(0,5);
-		var detail = E('div', { 'class': 'ns-app-detail', 'style': expanded.has(item.id) ? 'display:block' : 'display:none' }, E('div', { 'class': 'ns-detail-grid' }, [
+		var open = expanded.has(item.id);
+		var detail = E('div', { 'class': 'ns-app-detail', 'hidden': open ? null : '' }, open ? E('div', { 'class': 'ns-detail-grid' }, [
 			E('section', {}, [ E('h4', {}, _("Devices generating this traffic")), miniRows(item.devices, 'name', item.id + ':devices') ]),
-			E('section', {}, [ E('h4', {}, item.id === 'protocol:vpn' ? _("VPN endpoints (not inner destinations)") : _("Websites / services")), miniRows(hosts, 'name', item.id + ':hosts') ]),
+			E('section', {}, [ E('h4', {}, item.id === 'protocol:vpn' ? _("VPN endpoints (not inner destinations)") : _("Websites / services")), miniRows(item.hosts, 'name', item.id + ':hosts') ]),
 			classificationDetails(item),
 			E('button', { 'type': 'button', 'class': 'btn cbi-button ns-focus-application', 'click': function() { return focus(item); } }, _("View devices and trend for this traffic"))
-		]));
-		var button = E('button', { 'class': 'ns-app-main', 'type': 'button', 'aria-expanded': expanded.has(item.id) ? 'true' : 'false', 'click': function(ev) {
-			var open = detail.style.display !== 'none';
-			detail.style.display = open ? 'none' : 'block';
-			if (open) expanded.delete(item.id); else { expanded.add(item.id); dom.content(detail, E('p', {}, _("Loading details…"))); refresh(); }
-			ev.currentTarget.setAttribute('aria-expanded', open ? 'false' : 'true');
+		]) : []);
+		var button = E('button', { 'class': 'ns-app-main', 'type': 'button', 'aria-expanded': String(open), 'click': function(ev) {
+			open = !open;
+			detail.hidden = !open;
+			ev.currentTarget.setAttribute('aria-expanded', String(open));
+			if (!open) { expanded.delete(item.id); return; }
+			expanded.add(item.id);
+			dom.content(detail, E('p', {}, _("Loading details…")));
+			return refresh();
 		} }, [
 			E('span', { 'class': 'ns-rank' }, String(offset + localIndex + 1)),
 			E('span', { 'class': 'ns-app-label', 'title': sourceLabel(item) }, [E('strong', {}, applicationName(item))].concat(tunnelLabels(item))),
@@ -528,15 +485,15 @@ function applicationRows(items, page, expanded, refresh, focus, filtered) {
 function pager(current, pages, callback, label) {
 	if (pages <= 1) return E('span');
 	var children = [ E('button', { 'class': 'btn cbi-button', 'disabled': current === 1 ? '' : null, 'click': function() { callback(current - 1); } }, _("Previous")) ];
-	for (var i = 1; i <= pages; i++) {
-		if (i !== 1 && i !== pages && Math.abs(i - current) > 2) {
-			if (i === current - 3 || i === current + 3) children.push(E('span', {}, '…'));
-			continue;
-		}
-		(function(page) {
-			children.push(E('button', { 'class': 'btn cbi-button ' + (page === current ? 'cbi-button-action' : ''), 'aria-current': page === current ? 'page' : null, 'click': function() { callback(page); } }, String(page)));
-		})(i);
+	function pageButton(page) {
+		children.push(E('button', { 'class': 'btn cbi-button ' + (page === current ? 'cbi-button-action' : ''),
+			'aria-current': page === current ? 'page' : null, 'click': function() { callback(page); } }, String(page)));
 	}
+	pageButton(1);
+	if (current > 4) children.push(E('span', {}, '…'));
+	for (var i = Math.max(2, current-2); i <= Math.min(pages-1, current+2); i++) pageButton(i);
+	if (current < pages-3) children.push(E('span', {}, '…'));
+	pageButton(pages);
 	children.push(E('button', { 'class': 'btn cbi-button', 'disabled': current === pages ? '' : null, 'click': function() { callback(current + 1); } }, _("Next")));
 	return E('nav', { 'class': 'ns-pager', 'aria-label': label || _("Application ranking pages") }, children);
 }
@@ -598,6 +555,10 @@ function trendCurves(items, step, width, maximum) {
 	return chart;
 }
 
+function minuteIssues(item) {
+	return Array.isArray(item.issues) ? item.issues : item.issue ? [item.issue] : [];
+}
+
 function timeline(items, step, selection, clockAnomaly, rangeStart, rangeEnd) {
 	items = items || [];
 	if (!items.length) return E('div', { 'class': 'ns-empty' }, _("No trend data"));
@@ -613,11 +574,15 @@ function timeline(items, step, selection, clockAnomaly, rangeStart, rangeEnd) {
 		var start = new Date(sampleStart(item) * 1000);
 		var stop = clockAnomaly ? item.bucket + step : Math.min(item.bucket + step, rangeEnd || Date.now()/1000);
 		var end = new Date(Math.max(sampleStart(item), stop) * 1000);
-		var details = missing(item) ? _("No observation") : _("Download %s · Upload %s").format(bytes(item.download), bytes(item.upload));
-		if (item.issue === 'unattributed') details += ' · ' + _("Some traffic has no device match");
-		else if (item.issue === 'waiting') details += ' · ' + _("Awaiting attribution");
-		else if (item.issue === 'device') details += ' · ' + _("Device attribution incomplete");
-		else if (!missing(item) && item.coverage === 'partial') details += ' · ' + _("Partial observation");
+		var details = missing(item) ? (item.recording ? _("Awaiting the first sample") : _("No observation")) : _("Download %s · Upload %s").format(bytes(item.download), bytes(item.upload));
+		var issues = minuteIssues(item);
+		if (issues.indexOf('capture') >= 0 || !issues.length && !missing(item) && item.coverage === 'partial')
+			details += ' · ' + _("Partial observation");
+		if (issues.indexOf('device') >= 0)
+			details += ' · ' + (item.affected_devices ? _("Uncertain attribution for %d devices").format(item.affected_devices) : _("Device attribution incomplete"));
+		if (issues.indexOf('waiting') >= 0) details += ' · ' + _("Awaiting attribution");
+		if (issues.indexOf('unattributed') >= 0) details += ' · ' + _("Some traffic has no device match");
+		if (item.recording) details += ' · ' + _("In progress");
 		return displayDate(start) + ' — ' + displayDate(end) + ' ｜ ' + details;
 	}
 	var selectedItem = selection && items.find(function(item) { return item.bucket === selection.bucket; });
@@ -645,7 +610,7 @@ function timeline(items, step, selection, clockAnomaly, rangeStart, rangeEnd) {
 }
 
 return view.extend({
-	load: function() { return callSummary(0, '', 1, 1, 'total', 'desc', '[]', '', '', '', 'recent'); },
+	load: function() { return callSummary.apply(null, this.summaryArgs()); },
 
 	currentSort: function() { return { key: this.sortSelect && this.sortSelect.value || 'total', direction: this.orderSelect && this.orderSelect.value || 'desc' }; },
 
@@ -818,49 +783,28 @@ return view.extend({
 	},
 
 	trendPanel: function(data) {
-		var filtered = !!(data.identification || data.search || data.application || data.trend_fallback === 'filtered');
-		var recent = !filtered && (this.trendMode || 'recent') === 'recent';
 		var minute = data.timeline_source === 'device_minutes';
 		var items = data.timeline || [], step = data.timeline_resolution_seconds || (minute ? 60 : 3600);
 		var start = data.timeline_range_start, end = data.timeline_range_end;
-		// Hourly groups may begin before the first selected hour. In current-hour
-		// mode the minute query also includes part of the preceding hour.
-		if (!recent && Number.isFinite(data.range_start) && data.range_start > 0) {
-			start = Math.max(start || 0, data.range_start);
-			if (minute) items = items.filter(function(item) { return item.bucket >= start; });
-		}
-		var follow = !Number(data.hours) && data.history_compacted ? _("All retained details") : periodName(data.hours);
-		var selector = E('select', { 'id': 'ns-trend-window', 'disabled': filtered ? '' : null, 'change': L.bind(function(ev) {
-			this.trendMode = ev.target.value === 'range' ? 'range' : 'recent';
-			this.trendSelection = { bucket: null };
-			return this.refresh();
-		}, this) }, [
-			E('option', { 'value': 'range', 'selected': recent ? null : '' }, _("Follow report · %s").format(follow)),
-			E('option', { 'value': 'recent', 'selected': recent ? '' : null }, _("Last 60 minutes · chart only"))
-		]);
 		var notices = [];
-		var span = timeSpan(start, end);
 		var interval = minute ? _("Per minute") : step === 3600 ? _("Per hour") : _("Every %s hours").format(step/3600);
-		if (items.length && span)
-			notices.push(E('p', { 'class': 'ns-range ns-trend-scope' }, interval + ' · ' + span));
+		if (items.length)
+			notices.push(E('p', { 'class': 'ns-range ns-trend-scope' }, interval));
 		if (minute) {
 			if (data.minute_history_available === false)
 				notices.push(E('p', { 'class': 'ns-range ns-minute-history' }, _("No minute history yet. New observations will appear here; earlier minutes cannot be reconstructed.")));
-			else if (items.some(function(item) { return (!item.issue || item.issue === 'capture') && (item.covered === false || item.coverage === 'missing' || item.coverage === 'partial'); }))
+			else if (items.some(function(item) { return !item.recording && (!item.issue || item.issue === 'capture') && (item.covered === false || item.coverage === 'missing' || item.coverage === 'partial'); }))
 				notices.push(E('p', { 'class': 'ns-range ns-minute-coverage' }, _("Some minutes have incomplete collection. Gaps are unknown traffic, not zero.")));
 			var quality = [];
-			[['unattributed', _("Some traffic has no device match")], ['waiting', _("Awaiting attribution")], ['device', _("Device attribution incomplete")]].forEach(function(pair) {
-				var count = items.filter(function(item) { return item.issue === pair[0]; }).length;
+			[['unattributed', _("Some traffic has no device match")], ['waiting', _("Awaiting attribution")], ['device', _("Device totals may omit some traffic")]].forEach(function(pair) {
+				var count = items.filter(function(item) { return minuteIssues(item).indexOf(pair[0]) >= 0; }).length;
 				if (count) quality.push(pair[1] + ' · ' + _("%s min").format(count));
 			});
 			if (quality.length) notices.push(E('p', { 'class': 'ns-range ns-minute-quality' }, quality.join(' ｜ ')));
-		} else if (filtered) {
-			notices.push(E('p', { 'class': 'ns-range ns-trend-fallback' }, _("These filters only support hourly data. The chart follows the report period.")));
 		}
 		return E('section', { 'class': 'ns-section ns-trend-section' }, [
 			E('div', { 'class': 'ns-section-head ns-trend-heading' }, [
 				E('h3', {}, _("Device traffic trend")),
-				E('label', { 'class': 'ns-trend-control' }, [_("Chart period") + ' ', selector]),
 				E('div', { 'class': 'ns-legend' }, [E('span', { 'class': 'download' }, _("Download")), E('span', { 'class': 'upload' }, _("Upload"))])
 			])
 		].concat(notices, [timeline(items, step, this.trendSelection, data.clock_anomaly, start, end)]));
@@ -871,21 +815,21 @@ return view.extend({
 		var total = data.total || {}, order = this.currentSort();
 		this.expandedApps = this.expandedApps || new Set();
 		this.trendSelection = this.trendSelection || { bucket: null };
-		var filtered = !!(data.identification || data.search || data.application);
-		var applications = sorted(data.applications, order.key, order.direction);
-		var devices = sorted(data.devices, order.key, order.direction);
+		var filtered = !!(data.search || data.application);
+		// RPC orders all matches before pagination, including stable ties.
+		var applications = data.applications || [], devices = data.devices || [];
 		var pages = Math.max(1, Math.ceil((data.app_count || 0) / PAGE_SIZE));
 		this.appPage = Math.min(Math.max(this.appPage || 1, 1), pages);
 		var devicePages = Math.max(1, Math.ceil((data.device_count || 0) / PAGE_SIZE));
 		this.devicePage = Math.min(Math.max(this.devicePage || 1, 1), devicePages);
 		return E('div', { 'class': 'ns-dashboard', 'aria-live': 'polite' }, [
 			reportPeriod(data),
-			data.history_compacted ? E('p', { 'class': 'ns-archive-notice' }, _("Old data is kept as cumulative device, application and protocol totals, without daily records. All includes these totals; recent ranges, trends and domain searches cover retained details only.")) : E('span'),
+			data.archive_included ? E('p', { 'class': 'ns-archive-notice' }, _("Old data is kept as cumulative device, application and protocol totals, without daily records. All includes these totals; recent ranges, trends and domain searches cover retained details only.")) : E('span'),
 			data.archive_included ? E('p', { 'class': 'ns-archive-totals' }, _("Historical totals included in these results: download %s, upload %s.").format(bytes(data.archived_total && data.archived_total.download), bytes(data.archived_total && data.archived_total.upload))) : E('span'),
 			filtered ? E('p', { 'class': 'ns-result-scope' }, _("Results follow the selected filters. Matching an application name includes its traffic; matching only a domain includes only that domain's records.")) : E('span'),
 			this.trendPanel(data),
 			data.config_error ? E('p', { 'class': 'ns-config-error', 'role': 'alert' }, _("Settings are invalid. Historical data is still available. %s").format(errorMessage(data.config_error))) : E('span'),
-			data.clock_anomaly ? E('p', { 'class': 'ns-clock-warning', 'role': 'alert' }, _("Some records are ahead of the system clock. All history includes them; recent time ranges exclude future hours.")) : E('span'),
+			data.clock_anomaly ? E('p', { 'class': 'ns-clock-warning', 'role': 'alert' }, _("Future records are excluded from this period.")) : E('span'),
 			order.key === 'flows' ? E('p', { 'class': 'ns-flow-definition' }, _("A connection active in multiple hours is counted once per hour.")) : E('span'),
 			data.rules_error ? E('p', { 'role': 'alert' }, _("Community rules could not be loaded. Showing domains instead.")) : E('span'),
 			E('div', { 'class': 'ns-stats' }, [
@@ -896,17 +840,18 @@ return view.extend({
 				E('span', {}, _("Tunnel traffic identified by route is included in the device totals. Earlier unlabelled traffic is excluded from this breakdown."))
 			].concat(tunnelLabels(data))) : E('span'),
 			!data.device && !filtered ? tunnelPanel(data) : E('span'),
-			classificationCoverage(data),
 			collectionDiagnostics(data, this.diagnosticsExpanded, L.bind(function(ev) { this.diagnosticsExpanded = ev.currentTarget.open; }, this)),
 			!data.device && !filtered ? this.interfacePanel(data) : E('span'),
-			!data.device && !filtered ? wanPanel(data) : E('span'),
+			!data.device && !filtered ? wanPanel(data, this) : E('span'),
 			E('section', { 'class': 'ns-section ns-apps' }, [
 				E('div', { 'class': 'ns-section-head' }, [ E('h3', {}, _("Application and website ranking")), E('div', { 'class': 'ns-legend' }, [ E('span', { 'class': 'download' }, _("Download")), E('span', { 'class': 'upload' }, _("Upload")) ]) ]),
 				applicationRows(applications, this.appPage, this.expandedApps, L.bind(this.refresh, this), L.bind(this.focusApplication, this), filtered),
 				pager(this.appPage, pages, L.bind(function(page) { this.expandedApps.clear(); this.appPage = page; this.refresh(); }, this))
 			]),
-			E('div', { 'class': 'ns-lower-grid' }, [
-				E('section', { 'class': 'ns-section' }, [ E('div', { 'class': 'ns-section-head' }, E('h3', {}, _("Device ranking"))), deviceRows(devices, this.devicePage), pager(this.devicePage, devicePages, L.bind(function(page) { this.devicePage = page; this.refresh(); }, this), _("Device ranking pages")) ])
+			E('section', { 'class': 'ns-section' }, [
+				E('div', { 'class': 'ns-section-head' }, E('h3', {}, _("Device ranking"))),
+				deviceRows(devices, this.devicePage),
+				pager(this.devicePage, devicePages, L.bind(function(page) { this.devicePage = page; this.refresh(); }, this), _("Device ranking pages"))
 			])
 		]);
 	},
@@ -922,14 +867,22 @@ return view.extend({
 		});
 	},
 
-	refresh: function(force) {
-		if (this.searchTimer != null && force !== true) return this.refreshWorker || Promise.resolve();
-		var hours = Number(this.hoursSelect && this.hoursSelect.value || 0), device = this.deviceSelect && this.deviceSelect.value || '';
+	summaryArgs: function() {
 		var order = this.currentSort();
-		var visible = new Set((this.currentData && this.currentData.applications || []).map(function(item) { return item.id; }));
-		var expanded = Array.from(this.expandedApps || []).filter(function(id) { return visible.has(id); });
-		var trend = hours === 1 ? 'recent' : this.trendMode || 'recent';
-		var args = [hours, device, this.appPage || 1, this.devicePage || 1, order.key, order.direction, JSON.stringify(expanded), this.identificationSelect && this.identificationSelect.value || '', this.searchTerm || '', this.applicationFilter || '', trend], key = JSON.stringify(args);
+		var open = this.expandedApps;
+		var apps = (this.currentData && this.currentData.applications || [])
+			.filter(function(item) { return open && open.has(item.id); })
+			.map(function(item) { return item.id; });
+		var hours = periodHours(this.hoursSelect && this.hoursSelect.value);
+		return [hours, this.deviceSelect && this.deviceSelect.value || '',
+			this.appPage || 1, this.devicePage || 1, order.key, order.direction,
+			JSON.stringify({ apps: apps, wan: !!this.wanExpanded }), this.searchTerm || '', this.applicationFilter || '', hours === 1 ? 'hour' : 'range'];
+	},
+
+	refresh: function(force) {
+		if (this.clearingHistory) return this.refreshWorker || Promise.resolve();
+		if (this.searchTimer != null && force !== true) return this.refreshWorker || Promise.resolve();
+		var args = this.summaryArgs(), key = JSON.stringify(args);
 		// Polls and repeated clicks share the same in-flight query. If filters
 		// change, wait for it and run only the latest requested combination.
 		// A successful settings write forces a fresh query after older reads.
@@ -970,6 +923,40 @@ return view.extend({
 			}
 		}, this)).then(L.bind(function() {
 			if (this.pendingRefresh) return this.runRefresh();
+		}, this));
+	},
+
+	clearTrafficHistory: function(button, notice) {
+		if (this.clearingHistory || button.disabled) return;
+		if (!window.confirm(_("Clear traffic history for all devices and all time periods on this router? This permanently removes traffic details, totals and charts, including WAN and tunnel statistics. Settings and Anti-PCDN records are kept."))) return;
+		this.clearingHistory = button.disabled = true;
+		this.requestId = (this.requestId || 0) + 1;
+		this.pendingRefresh = this.refreshKey = null;
+		dom.content(notice, _("Clearing traffic history…"));
+		// Let an older report finish before the writer resets the ledger.
+		return Promise.resolve(this.refreshWorker).then(function() {
+			return clearHistory(true);
+		}).then(L.bind(function(result) {
+			if (!result || result.cleared !== true || result.error)
+				throw new Error(result && result.error || _("History reset was not confirmed. Refresh and try again."));
+			this.deviceSelect.value = this.deviceSearchInput.value = this.searchInput.value = '';
+			this.historyInterface = null;
+			this.currentData = {
+				enabled: this.currentData.enabled, control: this.currentData.control,
+				selected_interface: this.currentData.selected_interface, update: this.currentData.update,
+				version: this.currentData.version, applications: [], device_choices: []
+			};
+			this.updateDeviceChoices(this.currentData);
+			dom.content(this.contentNode, []);
+			dom.content(this.storageUsage, []);
+			dom.content(notice, _("Traffic history cleared."));
+			this.clearingHistory = false;
+			return this.changeFilters(true);
+		}, this)).catch(L.bind(function(error) {
+			dom.content(notice, _("Could not confirm clearing history. %s").format(errorMessage(error.message || error)));
+			dom.content(this.queryNotice, []);
+		}, this)).finally(L.bind(function() {
+			this.clearingHistory = button.disabled = false;
 		}, this));
 	},
 
@@ -1032,7 +1019,7 @@ return view.extend({
 
 	render: function(data) {
 		var style = E('style', {}, [
-			'.ns-toolbar{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin:16px 0 18px}.ns-field{display:flex;flex-direction:column;gap:5px}.ns-field label{font-size:12px;opacity:.65}.ns-field select{min-width:145px}.ns-stats{display:grid;grid-template-columns:repeat(3,minmax(150px,1fr));gap:12px;margin-bottom:14px}.ns-stat,.ns-section{background:var(--background-color-high,#fff);border:1px solid rgba(127,127,127,.16);border-radius:14px}.ns-stat{padding:16px 18px}.ns-stat-label{font-size:12px;opacity:.62}.ns-stat-value{font-size:27px;font-weight:700;margin:5px 0;font-variant-numeric:tabular-nums}.ns-stat-sub{font-size:12px;opacity:.58}.ns-stat.download .ns-stat-value,.ns-down strong{color:#2f7dd1}.ns-stat.upload .ns-stat-value,.ns-up strong{color:#d96545}.ns-section{padding:16px;margin-bottom:14px}.ns-section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.ns-section-head h3{font-size:16px;margin:0}.ns-section-head p{font-size:12px;opacity:.58;margin:4px 0 0}.ns-legend{display:flex;gap:15px;font-size:12px;opacity:.72}.ns-legend span:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}.ns-legend .download:before{background:#4d9de0}.ns-legend .upload:before{background:#ee7a59}.ns-app-item+.ns-app-item{border-top:1px solid rgba(127,127,127,.12)}.ns-app-main{appearance:none;width:100%;border:0;background:transparent;color:inherit;display:grid;grid-template-columns:32px minmax(150px,1.2fr) minmax(120px,1fr) minmax(185px,auto) 20px;gap:12px;align-items:center;padding:12px 4px;text-align:left;cursor:pointer}.ns-app-main:hover{background:rgba(127,127,127,.055)}.ns-rank{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(127,127,127,.1);font-size:12px;font-variant-numeric:tabular-nums}.ns-app-label,.ns-device-label{min-width:0;display:flex;flex-direction:column;gap:3px}.ns-app-label strong,.ns-device-label strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ns-app-label small,.ns-device-label small{font-size:11px;opacity:.56;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ns-bar{display:flex;height:8px;border-radius:8px;background:rgba(127,127,127,.11);overflow:hidden}.ns-bar-down{background:#4d9de0}.ns-bar-up{background:#ee7a59}.ns-values{display:flex;justify-content:flex-end;gap:14px;font-variant-numeric:tabular-nums}.ns-values span{display:flex;flex-direction:column;min-width:78px}.ns-values small{font-size:10px;opacity:.55}.ns-values strong{font-size:12px;font-weight:600}.ns-chevron{font-size:18px;transition:transform .15s}.ns-app-main[aria-expanded="true"] .ns-chevron{transform:rotate(180deg)}.ns-app-detail{padding:4px 4px 16px 48px}.ns-detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:14px 16px;background:rgba(127,127,127,.055);border-radius:11px}.ns-detail-grid h4{font-size:13px;margin:0 0 8px}.ns-mini-row{display:grid;grid-template-columns:minmax(110px,1fr) minmax(70px,.8fr) minmax(170px,auto);gap:10px;align-items:center;padding:7px 0}.ns-mini-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}.ns-device-row{display:grid;grid-template-columns:32px minmax(130px,1fr) minmax(90px,.8fr) minmax(180px,auto);gap:10px;align-items:center;padding:10px 3px;border-top:1px solid rgba(127,127,127,.1)}.ns-device-row:first-child{border-top:0}.ns-lower-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:14px}.ns-pager{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding-top:16px;border-top:1px solid rgba(127,127,127,.1);margin-top:8px}.ns-empty{padding:22px;text-align:center;opacity:.55}.ns-refresh{margin-bottom:1px}@media(max-width:1050px){.ns-app-main{grid-template-columns:30px minmax(140px,1fr) minmax(90px,.7fr) minmax(175px,auto) 18px}.ns-lower-grid{grid-template-columns:1fr}.ns-detail-grid{grid-template-columns:1fr}}@media(max-width:720px){.ns-stats{grid-template-columns:1fr}.ns-app-main{grid-template-columns:28px minmax(0,1fr) 18px}.ns-app-meter{grid-column:2/3}.ns-app-main>.ns-values{grid-column:2/3;justify-content:flex-start}.ns-chevron{grid-column:3;grid-row:1/4}.ns-app-detail{padding-left:4px}.ns-mini-row,.ns-device-row{grid-template-columns:minmax(100px,1fr) minmax(145px,auto)}.ns-mini-row>.ns-bar,.ns-device-meter{display:none}.ns-device-row>.ns-values{grid-column:2}.ns-values{gap:8px}.ns-values span{min-width:68px}}'
+			'.ns-toolbar{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin:16px 0 18px}.ns-field{display:flex;flex-direction:column;gap:5px}.ns-field label{font-size:12px;opacity:.65}.ns-field select{min-width:145px}.ns-stats{display:grid;grid-template-columns:repeat(3,minmax(150px,1fr));gap:12px;margin-bottom:14px}.ns-stat,.ns-section{background:var(--background-color-high,#fff);border:1px solid rgba(127,127,127,.16);border-radius:14px}.ns-stat{padding:16px 18px}.ns-stat-label{font-size:12px;opacity:.62}.ns-stat-value{font-size:27px;font-weight:700;margin:5px 0;font-variant-numeric:tabular-nums}.ns-stat-sub{font-size:12px;opacity:.58}.ns-stat.download .ns-stat-value,.ns-down strong{color:#2f7dd1}.ns-stat.upload .ns-stat-value,.ns-up strong{color:#d96545}.ns-section{padding:16px;margin-bottom:14px}.ns-section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.ns-section-head h3{font-size:16px;margin:0}.ns-section-head p{font-size:12px;opacity:.58;margin:4px 0 0}.ns-legend{display:flex;gap:15px;font-size:12px;opacity:.72}.ns-legend span:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}.ns-legend .download:before{background:#4d9de0}.ns-legend .upload:before{background:#ee7a59}.ns-app-item+.ns-app-item{border-top:1px solid rgba(127,127,127,.12)}.ns-app-main{appearance:none;width:100%;border:0;background:transparent;color:inherit;display:grid;grid-template-columns:32px minmax(150px,1.2fr) minmax(120px,1fr) minmax(185px,auto) 20px;gap:12px;align-items:center;padding:12px 4px;text-align:left;cursor:pointer}.ns-app-main:hover{background:rgba(127,127,127,.055)}.ns-rank{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(127,127,127,.1);font-size:12px;font-variant-numeric:tabular-nums}.ns-app-label,.ns-device-label{min-width:0;display:flex;flex-direction:column;gap:3px}.ns-app-label strong,.ns-device-label strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ns-app-label small,.ns-device-label small{font-size:11px;opacity:.56;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ns-bar{display:flex;height:8px;border-radius:8px;background:rgba(127,127,127,.11);overflow:hidden}.ns-bar-down{background:#4d9de0}.ns-bar-up{background:#ee7a59}.ns-values{display:flex;justify-content:flex-end;gap:14px;font-variant-numeric:tabular-nums}.ns-values span{display:flex;flex-direction:column;min-width:78px}.ns-values small{font-size:10px;opacity:.55}.ns-values strong{font-size:12px;font-weight:600}.ns-chevron{font-size:18px;transition:transform .15s}.ns-app-main[aria-expanded="true"] .ns-chevron{transform:rotate(180deg)}.ns-app-detail{padding:4px 4px 16px 48px}.ns-detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:14px 16px;background:rgba(127,127,127,.055);border-radius:11px}.ns-detail-grid h4{font-size:13px;margin:0 0 8px}.ns-mini-row{display:grid;grid-template-columns:minmax(110px,1fr) minmax(70px,.8fr) minmax(170px,auto);gap:10px;align-items:center;padding:7px 0}.ns-mini-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}.ns-device-row{display:grid;grid-template-columns:32px minmax(130px,1fr) minmax(90px,.8fr) minmax(180px,auto);gap:10px;align-items:center;padding:10px 3px;border-top:1px solid rgba(127,127,127,.1)}.ns-device-row:first-child{border-top:0}.ns-pager{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding-top:16px;border-top:1px solid rgba(127,127,127,.1);margin-top:8px}.ns-empty{padding:22px;text-align:center;opacity:.55}.ns-refresh{margin-bottom:1px}@media(max-width:1050px){.ns-app-main{grid-template-columns:30px minmax(140px,1fr) minmax(90px,.7fr) minmax(175px,auto) 18px}.ns-detail-grid{grid-template-columns:1fr}}@media(max-width:720px){.ns-stats{grid-template-columns:1fr}.ns-app-main{grid-template-columns:28px minmax(0,1fr) 18px}.ns-app-meter{grid-column:2/3}.ns-app-main>.ns-values{grid-column:2/3;justify-content:flex-start}.ns-chevron{grid-column:3;grid-row:1/4}.ns-app-detail{padding-left:4px}.ns-mini-row,.ns-device-row{grid-template-columns:minmax(100px,1fr) minmax(145px,auto)}.ns-mini-row>.ns-bar,.ns-device-meter{display:none}.ns-device-row>.ns-values{grid-column:2}.ns-values{gap:8px}.ns-values span{min-width:68px}}'
 		]);
 		/* Scope overrides above theme button/heading rules, including fixed
 		 * button heights used by several LuCI themes on phones. */
@@ -1065,7 +1052,6 @@ return view.extend({
 .ns-root .ns-legend>span { display:inline-flex!important; flex:0 0 auto!important; align-items:center; gap:6px; width:auto!important; min-width:max-content; margin:0!important; padding:0!important; white-space:nowrap!important; word-break:keep-all!important; overflow-wrap:normal!important; letter-spacing:normal; writing-mode:horizontal-tb; }
 .ns-root .ns-legend>span:before { display:block; flex:0 0 8px; width:8px; height:8px; margin:0!important; }
 .ns-root .ns-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
-.ns-root .ns-lower-grid { grid-template-columns:minmax(0,1fr); }
 .ns-root input.ns-switch { appearance:none!important; -webkit-appearance:none!important; position:relative; width:44px!important; min-width:44px; height:26px!important; padding:0!important; border:0!important; border-radius:16px; background:#888!important; cursor:pointer; }
 .ns-root input.ns-switch:before { content:''; position:absolute; width:20px; height:20px; top:3px; left:3px; border-radius:50%; background:#fff; transition:transform .15s; }
 .ns-root input.ns-switch:checked { background:#4d9de0!important; }
@@ -1076,8 +1062,6 @@ return view.extend({
 .ns-root .ns-trend-heading { flex-wrap:wrap; }
 .ns-root .ns-hour-window { display:flex; flex-wrap:wrap; gap:4px 14px; align-items:baseline; margin:0 0 14px; font-size:13px; font-variant-numeric:tabular-nums; }
 .ns-root .ns-hour-window small { font-size:12px; opacity:.8; }
-.ns-root .ns-trend-control { display:flex; flex-wrap:wrap; min-width:0; max-width:100%; align-items:center; gap:6px; font-size:12px; }
-.ns-root .ns-trend-control select { width:auto; min-width:0; max-width:100%; }
 .ns-root .ns-trend-axis { flex:0 0 60px; height:190px; display:flex; flex-direction:column; justify-content:space-between; font-size:11px; text-align:right; }
 .ns-root .ns-trend-scroll { flex:1; min-width:0; overflow-x:auto; overflow-y:hidden; }
 .ns-root .ns-trend-plot { position:relative; display:flex; width:100%; height:220px; gap:0; background:repeating-linear-gradient(to top,transparent 0,transparent calc(50% - 1px),rgba(127,127,127,.18) calc(50% - 1px),rgba(127,127,127,.18) 50%); background-size:100% 190px; background-repeat:no-repeat; }
@@ -1103,14 +1087,6 @@ return view.extend({
 .ns-root .ns-classification, .ns-root .ns-evidence { overflow-wrap:anywhere; }
 .ns-root .ns-evidence+.ns-evidence { border-top:1px solid rgba(127,127,127,.16); margin-top:8px; }
 .ns-root .ns-history-selector { display:block; margin:12px 0; }
-.ns-root .ns-coverage-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
-.ns-root .ns-coverage-item { min-width:0; overflow-wrap:anywhere; }
-.ns-root .ns-coverage-value { margin-top:6px; font-size:12px; font-variant-numeric:tabular-nums; }
-.ns-root .ns-coverage-bar { height:6px; margin-top:8px; background:rgba(127,127,127,.16); border-radius:3px; overflow:hidden; }
-.ns-root .ns-coverage-bar>span { display:block; height:100%; background:#4d9de0; }
-.ns-root .ns-coverage-domain .ns-coverage-bar>span { background:#689b73; }
-.ns-root .ns-coverage-protocol .ns-coverage-bar>span { background:#c68b45; }
-.ns-root .ns-coverage-unknown .ns-coverage-bar>span { background:#888; }
 .ns-root .ns-pager button { min-height:44px; min-width:40px; }
 .ns-root .ns-field input { min-width:0; max-width:100%; }
 .ns-root .ns-diagnostics summary { cursor:pointer; line-height:1.6; }
@@ -1124,7 +1100,6 @@ return view.extend({
 .ns-root .ns-update-actions { display:flex; gap:10px; flex-wrap:wrap; }
 .ns-root .ns-update-detail { white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }
 @media(max-width:720px) {
- .ns-root .ns-coverage-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
  .ns-root .ns-toolbar { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
  .ns-root .ns-field { min-width:0; }
  .ns-root .ns-diagnostic-counts { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -1163,18 +1138,13 @@ return view.extend({
 		var controls = E('div', { 'class': 'ns-toolbar' }, [
 			E('div', { 'class': 'ns-field' }, [ E('label', { 'for': 'ns-hours' }, _("Report period")), E('select', {
 				'id': 'ns-hours', 'change': L.bind(function() {
-					this.trendMode = 'range';
 					return this.changeFilters();
 				}, this)
-			}, [0, 1, 5, 24, 168].map(function(hours) {
-				return E('option', { 'value': String(hours), 'selected': hours === Number(data.hours || 0) ? '' : null }, periodName(hours));
+			}, [1, 24, 168].map(function(hours) {
+				return E('option', { 'value': String(hours), 'selected': hours === periodHours(data.hours) ? '' : null }, periodName(hours));
 			})) ]),
 			E('div', { 'class': 'ns-field' }, [ E('label', {}, _("Device")), E('select', { 'id': 'ns-device', 'change': L.bind(function() { return this.changeFilters(); }, this) }, [ E('option', { 'value': '' }, _("All devices")) ]) ]),
 			E('div', { 'class': 'ns-field' }, [ E('label', { 'for': 'ns-device-search' }, _("Find a device")), E('input', { 'id': 'ns-device-search', 'type': 'search', 'maxlength': '128', 'placeholder': _("Name, MAC or IP address"), 'input': L.bind(function() { this.updateDeviceChoices(this.currentData); }, this) }) ]),
-			E('div', { 'class': 'ns-field' }, [ E('label', { 'for': 'ns-identification' }, _("Identification level")), E('select', { 'id': 'ns-identification', 'change': L.bind(function() { return this.changeFilters(true); }, this) }, [
-				E('option', { 'value': '' }, _("All identification levels")), E('option', { 'value': 'application' }, _("Application identified")),
-				E('option', { 'value': 'domain' }, _("Domain or infrastructure only")), E('option', { 'value': 'protocol' }, _("Protocol only")), E('option', { 'value': 'unknown' }, _("Unidentified"))
-			]) ]),
 			E('div', { 'class': 'ns-field' }, [ E('label', { 'for': 'ns-search' }, _("Find application or domain")), E('input', { 'id': 'ns-search', 'type': 'search', 'maxlength': '128', 'input': L.bind(this.queueSearch, this), 'keydown': L.bind(function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); return this.changeFilters(true); } }, this) }) ]),
 			E('div', { 'class': 'ns-field' }, [ E('label', {}, _("Sort by")), E('select', { 'id': 'ns-sort', 'change': rerender }, [ E('option', { 'value': 'total' }, _("Total traffic")), E('option', { 'value': 'download' }, _("Download")), E('option', { 'value': 'upload' }, _("Upload")), E('option', { 'value': 'flows' }, _("Hourly active connections")) ]) ]),
 			E('div', { 'class': 'ns-field' }, [ E('label', {}, _("Order")), E('select', { 'id': 'ns-order', 'change': rerender }, [ E('option', { 'value': 'desc' }, _("Highest first")), E('option', { 'value': 'asc' }, _("Lowest first")) ]) ]),
@@ -1211,9 +1181,14 @@ return view.extend({
 				dom.content(storageMessage, _("Saved. The collector will apply the setting automatically.")); return this.refresh(true);
 			}, this)).catch(function(error) { dom.content(storageMessage, _("Could not save: %s").format(errorMessage(error.message || error))); }).finally(function() { storageSave.disabled = false; storageInput.disabled = false; });
 		}, this) }, _("Save storage setting"));
+		var clearMessage = E('p', { 'role': 'status' });
+		var clearButton = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-negative ns-clear-history',
+			'click': L.bind(function() { return this.clearTrafficHistory(clearButton, clearMessage); }, this)
+		}, _("Clear traffic history"));
 		root.appendChild(E('section', { 'class': 'ns-section ns-storage-settings' }, [ E('div', { 'class': 'ns-section-head' }, E('h3', {}, _("Storage settings"))),
 			this.storageUsage,
-			E('div', { 'class': 'ns-controls' }, [ E('label', {}, [ _("Record limit (MiB)") + ' ', storageInput ]), storageSave ]),
+			E('div', { 'class': 'ns-controls' }, [ E('label', {}, [ _("Record limit (MiB)") + ' ', storageInput ]), storageSave, clearButton ]),
+			clearMessage,
 			E('p', { 'class': 'ns-range' }, _("Details are kept for 7 days, then compacted into cumulative device, application and protocol totals. 0 means unlimited. At the limit, old cumulative entries are removed before hourly details. Writes may temporarily exceed the limit. Records stay in /tmp and are cleared on reboot; the capacity setting is kept.")), storageMessage
 		]));
 		this.updatePanel = E('section', { 'class': 'ns-section ns-update-panel' });
@@ -1222,7 +1197,7 @@ return view.extend({
 		this.errorNode = E('p', { 'role': 'alert' });
 		root.insertBefore(this.errorNode, content);
 		this.hoursSelect = controls.querySelector('#ns-hours'); this.deviceSelect = controls.querySelector('#ns-device'); this.sortSelect = controls.querySelector('#ns-sort'); this.orderSelect = controls.querySelector('#ns-order'); this.contentNode = content; this.currentData = data; this.appPage = 1;
-		this.identificationSelect = controls.querySelector('#ns-identification'); this.searchInput = controls.querySelector('#ns-search'); this.deviceSearchInput = controls.querySelector('#ns-device-search');
+		this.searchInput = controls.querySelector('#ns-search'); this.deviceSearchInput = controls.querySelector('#ns-device-search');
 		this.updateDeviceChoices(data);
 		this.updateAnalysis(data);
 		this.paintUpdate();

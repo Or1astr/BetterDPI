@@ -59,6 +59,14 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual([r['outcome'] for r in self.records()],
                          ['evidence_incomplete', 'below_threshold', 'below_threshold'])
 
+    def test_three_network_gate_is_only_a_proposed_upload_condition(self):
+        self.record([self.row(evidence_source='conntrack_fast', detection_path='early_distribution',
+                              threshold_basis='balanced_growth', _support=[('local-only',)])])
+        event, = self.records()
+        self.assertEqual((event['outcome'], event['sample_type'], event['executed']),
+                         ('would_arm', 'conditional_upload', False))
+        self.assertNotIn('_support', event)
+
     def test_vpn_proxy_shared_and_allowlisted_connections_never_become_proposals(self):
         for guard in ('protected_transport', 'unsupported_proxy', 'shared_transport', 'allowlisted'):
             self.record([self.row(score=100, guards=[guard])])

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import netify_collector as collector
 import netify_storage as storage
-from netify_proxy import RedirectMap, connection_events
+from netify_proxy import RedirectMap, connection_events, connection_tuple
 
 
 class ProxyTest(unittest.TestCase):
@@ -260,9 +260,9 @@ class ProxyTest(unittest.TestCase):
         mapping = RedirectMap()
         with patch.object(mapping, 'refresh') as refresh:
             for protocol in (17, 1, 58, None):
-                self.assertIsNone(mapping.lookup({'ip_protocol': protocol}))
+                self.assertIsNone(mapping.lookup(connection_tuple({'ip_protocol': protocol})))
             refresh.assert_not_called()
-            mapping.lookup({'ip_protocol': 6})
+            mapping.lookup(connection_tuple({'ip_protocol': 6}))
             refresh.assert_called_once()
 
     def test_proxy_listener_prefilter_and_shared_wan_parse(self):
@@ -290,6 +290,41 @@ class ProxyTest(unittest.TestCase):
             self.assertEqual(parsed.call_count, 3)
             self.assertEqual(len(mapping.entries), 4)
             self.assertEqual(len(mapping.egress_entries), 2)
+
+    def test_local_fallback_only_scans_pending_exact_pairs_during_existing_refresh(self):
+        import io
+        import netify_proxy as proxy
+        reverse = ('ipv4 2 tcp 6 100 src=192.0.2.1 dst=192.0.2.2 sport=41000 dport=22 '
+                   'src=192.0.2.2 dst=192.0.2.1 sport=22 dport=41000')
+        outgoing = ('ipv4 2 udp 17 100 src=192.0.2.2 dst=192.0.2.1 sport=3333 dport=50000 '
+                    'src=192.0.2.1 dst=192.0.2.2 sport=50000 dport=3333')
+        redirected = ('ipv4 2 tcp 6 100 src=192.0.2.2 dst=203.0.113.4 sport=12345 dport=443 '
+                      'src=192.0.2.1 dst=192.0.2.2 sport=7892 dport=12345')
+        unrelated = reverse.replace('41000','41001')
+        rows = '\n'.join([reverse, outgoing, redirected, unrelated])
+        incoming = (6, '192.0.2.2',22, '192.0.2.1',41000)
+        direct = (17, '192.0.2.2',3333, '192.0.2.1',50000)
+        translated = (6, '192.0.2.2',12345, '192.0.2.1',7892)
+        p = RedirectMap()
+        p.want_egress=True
+        with patch.object(proxy.time, 'monotonic', return_value=1000) as clock, \
+                patch('netify_proxy.open', side_effect=lambda *_: io.StringIO(rows)) as scan, \
+                patch.object(proxy,'outbound_socket_snapshot', return_value=''):
+            for key in (incoming,direct,translated):
+                self.assertFalse(p.local_service(key))
+            scan.assert_not_called()
+            p.refresh()
+            self.assertEqual(scan.call_count,1)
+            self.assertEqual(p.local_pairs, {incoming:'local_reverse',direct:'local_direct'})
+            self.assertTrue(p.local_service(incoming))
+            self.assertFalse(p.local_service(translated))
+            self.assertFalse(p.local_service((6,'192.0.2.2',22,'192.0.2.1',41001)))
+            clock.return_value+=36
+            self.assertFalse(p.local_service(incoming))
+            for i in range(900):
+                p.local_service((6,'192.0.2.2',22,'192.0.2.1',42000+i))
+            self.assertLessEqual(len(p.local_queries),512)
+            self.assertEqual(scan.call_count,1)
 
     def test_old_tcp_hour_expires_while_the_connection_is_still_active(self):
         with self.collector() as instance, patch.object(collector.time, 'monotonic', return_value=100) as clock:

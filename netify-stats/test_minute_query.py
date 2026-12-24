@@ -59,6 +59,29 @@ class MinuteQueryTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
+    def test_dashboard_period_drives_the_timeline_and_only_open_sections_load(self):
+        request = dict(hours=1, trend='hour', expanded=json.dumps({'apps': ['netify.example'], 'wan': False}))
+        with patch.object(rpc, 'query_wan', return_value=[]) as wan:
+            result = rpc.query_summary(request)
+            wan.assert_not_called()
+            self.assertIsNone(result['wan_interfaces'])
+            self.assertTrue(result['applications'][0]['devices'])
+            self.assertEqual(result['timeline_range_start'], result['range_start'])
+            self.assertEqual(result['timeline'][0]['bucket'], result['range_start'])
+            self.assertEqual(result['timeline_source'], 'device_minutes')
+            expanded = rpc.query_summary(dict(request, expanded='{"apps":["netify.example"],"wan":true}'))
+            wan.assert_called_once()
+            self.assertEqual(expanded['total'], result['total'])
+            self.assertEqual(expanded['timeline'], result['timeline'])
+            self.assertEqual(expanded['applications'], result['applications'])
+            scoped = rpc.query_summary(dict(request, search='example'))
+            self.assertEqual(scoped['timeline_source'], 'hourly')
+            self.assertEqual(scoped['total'], result['total'])
+            wan.assert_called_once()
+            legacy = rpc.query_summary(dict(request, expanded='["netify.example"]'))
+            self.assertEqual(legacy['applications'], result['applications'])
+            self.assertEqual(wan.call_count, 2)
+
     def test_recent_chart_has_60_real_buckets_without_changing_totals(self):
         selected = rpc.query_summary({'hours': 1})
         result = rpc.query_summary({'hours': 1, 'trend': 'recent',

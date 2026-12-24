@@ -16,7 +16,7 @@ from test_anti_pcdn_firewall import conntrack_payload, ROW
 from anti_pcdn import conntrack as ct
 from anti_pcdn.fast import FastObserver
 from anti_pcdn.runtime import Worker
-from anti_pcdn.scoring import KIB, MIB
+from anti_pcdn.scoring import KIB, MIB, decision, REVOKING_GUARDS
 from anti_pcdn import history
 
 
@@ -39,6 +39,35 @@ class AlgorithmTests(unittest.TestCase):
             self.assertIsNone(submit('flow_stats', digest='mirror', proxy=True))
             self.assertIsNone(submit('flow', **meta))
             self.assertIsNone(submit('flow_stats', digest='mirror', first_seen_at=4444, proxy=True))
+
+    def test_only_enabled_unprotected_auto_candidates_can_propose_a_block(self):
+        settings = dict(enabled=True, mode='auto', threshold=80)
+        self.assertEqual(decision(settings, 80, [])['decision'], 'block')
+        self.assertEqual(decision(settings, 79, [])['decision'], 'observe')
+        for overrides in ({'mode':'observe'}, {'enabled':False}):
+            self.assertEqual(decision(dict(settings, **overrides), 100, [])['decision'], 'observe')
+        for guard in REVOKING_GUARDS | {'suppressed', 'incomplete_window'}:
+            self.assertEqual(decision(settings, 100, [guard])['decision'], 'observe')
+
+    def test_single_guard_pass_and_failed_counter_still_protects(self):
+        stream = Stream(allow_domains=['voice.example'])
+        stream.metadata()
+        with patch.object(stream.engine, '_protect', wraps=stream.engine._protect) as check:
+            stream.event(now=1)
+            self.assertEqual(check.call_count, 1)
+            stream.event(now=2, total_bytes='invalid', dns_host_name='a.voice.example')
+            self.assertEqual(check.call_count, 2)
+        self.assertIn('allowlisted', stream.engine.fast_metadata(2)[0]['guards'])
+
+    def test_receivers_in_one_network_share_one_vote_and_cap(self):
+        peers = {f'11.{i}.1.1': (512*KIB, 0, {i}, {(100+i, 443)}) for i in range(4)}
+        peers['11.0.1.2'] = (MIB,0,{4},{(105,443)})
+        networks, amount, stamps = history.distribution_sample(peers)
+        self.assertEqual(len(networks),4)
+        self.assertEqual(amount,4*384*KIB)
+        self.assertEqual(stamps,{1,2,3,4})
+        del peers['11.3.1.1']
+        self.assertIsNone(history.distribution_sample(peers))
 
     def test_late_media_alias_or_domain_exemption_withdraws_canonical_lease(self):
         for extra in ({'detected_protocol_name': 'RTP'}, {'host_server_name': 'a.voice.example'}):

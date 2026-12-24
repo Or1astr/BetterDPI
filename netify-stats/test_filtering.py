@@ -114,7 +114,7 @@ class FilteringTest(unittest.TestCase):
             compact_schema(db)
             for search, label, upload in (
                     ('JD.com', '京东', 21), ('京東', '京东', 21), ('華為', '华为', 22),
-                    ('嗶哩嗶哩', '哔哩哔哩', 23), ('淘寶', '淘宝', 24), ('騰訊', '腾讯', 90)):
+                    ('嗶哩嗶哩', '哔哩哔哩', 23), ('淘寶', '淘宝', 24), ('騰訊', '微信', 90), ('微信', '微信', 90)):
                 with self.subTest(search=search):
                     classifier = Classifier(RULES)
                     classifier.rules['exact']['shop.example'] = ['taobao']
@@ -122,6 +122,23 @@ class FilteringTest(unittest.TestCase):
                     self.assertEqual(result['total']['upload'], upload)
                     self.assertEqual([app['name'] for app in result['applications']], [label])
                     self.assert_consistent(result)
+
+    def test_merged_service_preserves_both_sources_and_filters_evidence(self):
+        with sqlite3.connect(':memory:') as db:
+            history(db)
+            db.executemany('INSERT INTO hourly VALUES (?,?,?,?,?,?,?,?,?)', [
+                (3600,'a','192.0.2.2','netify.apple-icloud','TLS','native.example',10,20,1),
+                (7200,'b','192.0.2.3','Unknown','TLS','www.icloud.com',30,60,2)])
+            compact_schema(db)
+            result = self.query(db, application='netify.apple-icloud', expanded=['netify.apple-icloud'])
+            self.assert_consistent(result)
+            row, = result['applications']
+            self.assertEqual((row['id'], row['upload'], len(row['devices'])), ('community:icloud',40,2))
+            self.assertEqual(set(row['source_names']), {'DLC','Netify'})
+            row, = self.query(db, search='www.icloud.com')['applications']
+            self.assertEqual((row['upload'],row['source_names']), (30,['DLC']))
+            row, = self.query(db, search='native.example')['applications']
+            self.assertEqual((row['upload'],row['source_names']), (10,['Netify']))
 
     def test_all_matching_and_empty_filters_keep_time_and_device_scope(self):
         with sqlite3.connect(':memory:') as db:
@@ -221,6 +238,45 @@ class FilteringTest(unittest.TestCase):
                 self.assertFalse(db.execute("SELECT name FROM sqlite_master WHERE name='netify_selected_groups'").fetchall())
             self.assertEqual(normalize_filters('all', ' a ', None), ('', 'a', ''))
             self.assertEqual(tuple(map(len, normalize_filters('', 's'*300, 'a'*1000))), (0, 128, 512))
+
+    def test_historical_ip_scope_keeps_the_matched_address_in_ranking_and_details(self):
+        with sqlite3.connect(':memory:') as db:
+            history(db)
+            for schema in (1,2,3):
+                if schema == 2:
+                    make_version_two(db)
+                elif schema == 3:
+                    compact_schema(db)
+                with self.subTest(schema=schema):
+                    values = self.query(db, device='192.0.2.2', expanded=['community:openai'],
+                                        names={'192.0.2.2':'New DHCP owner'})
+                    row, = values['devices']
+                    app = next(a for a in values['applications'] if a['id']=='community:openai')
+                    member, = app['devices']
+                    for item in (row,member):
+                        self.assertEqual(item['ip'],'192.0.2.2')
+                        self.assertNotEqual(item['name'],'New DHCP owner')
+                    self.assertEqual(self.query(db, device='a')['devices'][0]['ip'],'192.0.2.4')
+
+    def test_expanded_rows_reuse_device_query_and_do_not_double_classify_search_hits(self):
+        with sqlite3.connect(':memory:') as db:
+            history(db)
+            compact_schema(db)
+            statements = []
+            classifier = Classifier(RULES)
+            baseline = self.query(db, search='openai')
+            count = db.execute('SELECT COUNT(*) FROM (SELECT 1 FROM hourly_data GROUP BY app_id,host_id,protocol_id)').fetchone()[0]
+            db.set_trace_callback(statements.append)
+            with patch.object(classifier, 'classify', wraps=classifier.classify) as classify:
+                result = self.query(db, search='openai', classifier=classifier, expanded=['community:openai'])
+            self.assertEqual(classify.call_count, count)
+            self.assertEqual(result['total'], baseline['total'])
+            self.assertEqual(result['devices'], baseline['devices'])
+            self.assertEqual(result['timeline'], baseline['timeline'])
+            self.assert_consistent(result)
+            reads = [s for s in statements if 'FROM hourly_data' in s and 'SUM(' in s]
+            self.assertEqual(len(reads),2)
+            self.assertIn('JOIN temp.netify_selected_groups', reads[-1])
 
     def test_unfiltered_requests_do_not_create_scratch_tables(self):
         with sqlite3.connect(':memory:') as db:

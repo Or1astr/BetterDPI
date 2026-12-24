@@ -621,7 +621,7 @@ class ArchiveTests(unittest.TestCase):
         self.policy = storage.StoragePolicy(self.db, self.path)
         self.now = 2000000//3600*3600
         self.cutoff = self.now-storage.DETAIL_RETENTION_SECONDS
-        self.classifier_factory = lambda: Classifier(Path(__file__).parent/'rules/community-rules.json')
+        self.classifier_factory = lambda **kwargs: Classifier(Path(__file__).parent/'rules/community-rules.json', **kwargs)
         factory = patch('netify_classify.Classifier', side_effect=self.classifier_factory)
         factory.start()
         self.addCleanup(factory.stop)

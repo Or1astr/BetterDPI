@@ -12,6 +12,7 @@ import re
 
 
 TARGETS = {'24.10': ('24.10.8', 'ipk'), '25.12': ('25.12.5', 'apk')}
+ARCHITECTURES = ('x86_64', 'aarch64_cortex-a53', 'aarch64_generic')
 MAX_PACKAGE_SIZE = 16 * 1024 * 1024
 STABLE_VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})')
 
@@ -39,16 +40,21 @@ def file_digest(path):
 def build_manifest(release_dir, version, tag):
     validate_version(version, tag)
     release_dir = Path(release_dir)
+    # Older releases contain a single architecture-independent package.
+    # A native release must never silently fall back to a stale -all file.
+    native = tuple(map(int, version.split('.'))) >= (0, 6, 0)
     packages = {}
     for series, (sdk, extension) in TARGETS.items():
-        filename = 'BetterDPI-%s-openwrt-%s-all.%s' % (version, sdk, extension)
-        size, checksum = file_digest(release_dir / filename)
-        alias = 'BetterDPI-openwrt-%s-all.%s' % (series, extension)
-        if file_digest(release_dir / alias) != (size, checksum):
-            raise ValueError('Fixed download alias differs from versioned package: ' + alias)
-        packages[series] = {'filename': filename, 'format': extension,
-                            'sha256': checksum, 'size': size}
-    return {'schema': 1, 'version': version, 'tag': tag, 'packages': packages}
+        variants = {}
+        for arch in ARCHITECTURES if native else ('all',):
+            filename = f'BetterDPI-{version}-openwrt-{sdk}-{arch}.{extension}'
+            size, checksum = file_digest(release_dir / filename)
+            alias = f'BetterDPI-openwrt-{series}-{arch}.{extension}'
+            if file_digest(release_dir / alias) != (size, checksum):
+                raise ValueError('Fixed download alias differs from versioned package: ' + alias)
+            variants[arch] = {'filename': filename, 'format': extension, 'sha256': checksum, 'size': size}
+        packages[series] = variants if native else variants['all']
+    return {'schema': 2 if native else 1, 'version': version, 'tag': tag, 'packages': packages}
 
 
 def main():

@@ -748,6 +748,26 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(stream.engine.candidates(100), [])
         self.assertEqual(stream.engine._sample_count, 0)
 
+    def test_socket_index_keeps_all_aliases_through_reuse_and_retirement(self):
+        stream = Stream()
+        stream.metadata(0, now=0)
+        stream.metadata(1, now=0, local_mac='02:66:77:88:99:aa', detected_protocol_name='RTP')
+        stream.metadata(2, now=0, local_port=42000)
+        stream.metadata(0, now=1, other_ip='12.0.0.1')
+        e = stream.engine
+        sock = ('192.168.1.2',17,40000)
+        def check():
+            all_rows = [r for r in e.fast_metadata(2) if (r['ip'],r['proto'],r['sport'])==sock]
+            scoped = e.fast_metadata(2, sockets={sock})
+            self.assertCountEqual(scoped,all_rows)
+            return scoped
+        self.assertTrue(any('protected_transport' in r['guards'] for r in check()))
+        for key in list(e.flows):
+            e._remove(key)
+            check()
+        self.assertFalse(e.socket_groups)
+        self.assertFalse(e.members)
+
     def test_suppression_removes_blocked_flow_and_requires_its_fresh_window(self):
         stream = Stream()
         rows = stream.populate(count=24)

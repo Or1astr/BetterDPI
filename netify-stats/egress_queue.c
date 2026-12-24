@@ -1,7 +1,9 @@
-/* Linux, single native verdict thread. Python owns policy and lifecycle,
+/* Linux, single native verdict thread. C++ owns policy and lifecycle,
  * never a packet verdict. NFQUEUE exports CT metadata, total length, and
  * one byte of IP version header. No transport or application payload. */
 #include "egress_budget.h"
+#include "egress_queue.h"
+#include <errno.h>
 #include <string.h>
 
 typedef unsigned char u8;
@@ -19,23 +21,17 @@ extern int nfq_set_verdict(void *,u32,u32,u32,const u8 *);
 
 enum { PASS = 1, DROP = 0, MSG_FLAGS = 0x40 | 0x20, UDP = 17, TCP = 6 };
 enum { FLOWS = 2048, GROUPS = 32, COLLISIONS = 16 };
-enum { BIND_FLOW = 1, VETO = 2, FLUSH = 3, CLOSE_FLOW = 4, STOP = 5, PULSE = 6,
-       SUPPORT = 7, REPORT = 8 };
-enum { PKTS, BYTES, SEEN, FRESH_BOUND, ADMITTED, REJECTED, REJECT_BYTES, REJECT_FLOWS,
-       PRE_PASS, PREFIX_CREDIT, NOT_READY, BAD_CT, WRONG_PATH, REVOKED, TABLE_BUSY,
-       CLOCK_ERR, REVERSE, RESET, MAX_GROUP_UP, FIRST_REJECT_UP, FIRST_REJECT_MS,
-       ID_1, ID_5, ID_10, ID_30, ID_SLOW, LABEL_5, LABEL_10, LABEL_30, LABEL_100,
-       LABEL_SLOW, AGED_BYTES, SKIPPED, DELAYED_CREDIT,
-       RECHECKS, ASSISTED, REVERSED, AFTER_PASS, AFTER_PENDING, AFTER_UNCERTAIN,
-       HIT_GROUPS, MISSED_REPORTS, STAGED, ACTIVATED, STAGED_BYTES,
-       GROUP_BUSY, SLOT_BUSY, RECYCLED, NON_WITNESS, UNBOUND_BYTES, TOTAL_STATS };
+#define QUEUE_INDEX(index, name) index,
+enum { BETTERDPI_QUEUE_COUNTERS(QUEUE_INDEX) TOTAL_STATS };
+#undef QUEUE_INDEX
+_Static_assert(RETIRED_VERDICTS==50, "legacy pulse ABI");
 
 struct key {
     u8 family, proto, id[4], sport[2], dport[2], mac[6], source[16], peer[16];
 };
 _Static_assert(sizeof(struct key)==48, "packed key");
 struct state {
-    u64 native[512], cookie, used;
+    u64 native[512], cookie, used, first_pass;
     u8 label[12], proto;
 };
 struct connection {
@@ -57,13 +53,17 @@ enum { REPORTS = 32 };
 struct receipt {
     u64 cookie, first, last, before, after, late, uncertain, denied, packets;
     u64 flows, rechecks, assisted, first_ct, last_ct, last_start, last_hold;
+    u64 start, after60, late60, uncertain60, reasons[PASS_REASONS], first_proof, last_proof, pre_late;
     u8 label[12], pad[4];
 };
-_Static_assert(sizeof(struct receipt)==144, "receipt ABI");
+_Static_assert(sizeof(struct receipt)==256, "receipt ABI");
 static struct receipt report[REPORTS];
+_Static_assert(sizeof report <= 8192, "report datagram");
 static u32 report_head, hints;
 struct hint { u64 until; u8 label[12]; };
 static struct hint support[GROUPS];
+
+unsigned int betterdpi_inline_patch(void) { return 5; }
 
 static struct receipt *receipt(struct state *g) {
     if (!g->cookie) return NULL;
@@ -87,6 +87,17 @@ static u32 be32(const u8 *v) { return (be16(v)<<16)|be16(v+2); }
 static u64 be64(const u8 *v) { return ((u64)be32(v)<<32)|be32(v+4); }
 static u32 le16(const u8 *v) { return ((u32)v[1]<<8)|v[0]; }
 static u32 le32(const u8 *v) { return (le16(v+2)<<16)|le16(v); }
+/* A hook change can retire an already queued skb. Linux then returns an
+ * asynchronous NLMSG_ERROR for our verdict. Accept only the full echoed
+ * NFQNL_MSG_VERDICT for this queue and an ordinary ACCEPT or DROP. */
+int betterdpi_retired_verdict(const u8 *data,size_t len,u16 number) {
+    if (len!=52 || le32(data)!=len || le16(data+4)!=2 || le32(data+16)!=(u32)-ENOENT ||
+        le32(data+20)!=32 || le16(data+24)!=0x301 || !(le16(data+26)&1) ||
+        le32(data+8)!=le32(data+28) || data[37]!=0 || be16(data+38)!=number ||
+        le16(data+40)!=12 || le16(data+42)!=2 || be32(data+44)>PASS) return -1;
+    return (int)be32(data+44);
+}
+
 static u64 ms(int clock) {
     struct stamp ts;
     return clock_gettime(clock,&ts) ? 0 : (u64)ts.sec*1000+(u64)ts.ns/1000000;
@@ -231,7 +242,7 @@ static void bind_flow(struct connection *s,const u8 *label,u64 birth,u64 until,u
         u32 ports=be16(k.sport)<<16|be16(k.dport);
         if (!bind_member((struct cohort *)g->native,(struct member *)s->native,
                          g->cookie,s->epoch,network,ports,now)) return;
-        if (k.proto==UDP) handoff_deadline((struct cohort*)g->native,handoff(g->label,now));
+        if (k.proto==UDP) refresh_handoff((struct cohort*)g->native,now,handoff(g->label,now));
         if (s->first && s->last_rx>65535) { cancel(s);return; }
         if (s->last_rx)
             decide((struct cohort *)g->native,(struct member *)s->native,
@@ -239,12 +250,25 @@ static void bind_flow(struct connection *s,const u8 *label,u64 birth,u64 until,u
         if (!s->granted && s->first && s->pending.total) {
             u64 passed=s->pending.total;
             struct receipt *r=receipt(g);
-            if (r && s->pending.last>=r->first) {
+            if (!g->first_pass || s->first < g->first_pass) g->first_pass=s->first;
+            if (r && g->first_pass<r->start) r->start=g->first_pass;
+            if (r && s->pending.last<r->first) {
+                /* Attribution arrived after the first drop, but every
+                 * packet in this prefix was already through by then. */
+                r->pre_late+=passed;
+                r->last=now;
+            } else if (r) {
                 if (s->first>r->first) {
                     r->late+=passed;stats[AFTER_PENDING]+=passed;
                 } else {
                     r->uncertain+=passed;stats[AFTER_UNCERTAIN]+=passed;
                 }
+                /* A prefix crossing either boundary cannot be split
+                 * precisely. Retain it separately as a possible upper bound. */
+                if (s->first>r->first && s->pending.last<r->first+60000)
+                    r->late60+=passed;
+                else if (s->first<r->first+60000)
+                    r->uncertain60+=passed;
                 r->last=now;
             }
             g->used=now;
@@ -327,7 +351,14 @@ static int inspect(const u8 *p,unsigned n,const struct attr *a,u64 now,
         *event=s;return DROP;
     }
     struct receipt *r=receipt(g);
-    if (r) { r->last=now;r->after+=size;stats[AFTER_PASS]+=size; }
+    if (!g->first_pass) g->first_pass=now;
+    if (r) {
+        unsigned why=last_pass_reason((struct member*)s->native);
+        r->last=now;r->after+=size;stats[AFTER_PASS]+=size;
+        if (now<r->first+60000) r->after60+=size;
+        if (why<PASS_REASONS) r->reasons[why]+=size;
+        r->last_proof=proof_generation((struct cohort*)g->native);
+    }
     return PASS;
 }
 
@@ -336,9 +367,9 @@ static int inspect(const u8 *p,unsigned n,const struct attr *a,u64 now,
 static int control(int fd,u64 now) {
     u8 msg[1+GROUPS*20];
     long n=recvfrom(fd,msg,sizeof msg,MSG_FLAGS,NULL,NULL);
-    if (n==1 && msg[0]==PULSE) {
+    if (n==1 && (msg[0]==PULSE || msg[0]==LEGACY_PULSE)) {
         last_pulse=now;
-        send(fd,stats,sizeof stats,0x40|0x4000);
+        send(fd,stats,msg[0]==PULSE ? sizeof stats : RETIRED_VERDICTS*sizeof(u64),0x40|0x4000);
     } else if (n==1 && msg[0]==REPORT) {
         if (send(fd,report,sizeof report,0x40|0x4000)!=(long)sizeof report)
             stats[MISSED_REPORTS]++;
@@ -351,7 +382,7 @@ static int control(int fd,u64 now) {
             support[hints++].until=until;
         }
         for (unsigned i=0;i<GROUPS;i++) if (groups[i].cookie && groups[i].proto==UDP)
-            handoff_deadline((struct cohort*)groups[i].native,handoff(groups[i].label,now));
+            refresh_handoff((struct cohort*)groups[i].native,now,handoff(groups[i].label,now));
     } else if (n==1 && msg[0]==FLUSH) flush();
     else if (n==1 && msg[0]==STOP) return 0;
     else if (n==69 && msg[0]==BIND_FLOW) {
@@ -380,6 +411,7 @@ int run_queue(int fd,void *qh,int policy,u16 number,int input,u32 *outputs,unsig
     while (1) {
         struct poll_pair pair[2]={{policy,1,0},{fd,1,0}};
         int ret=poll(pair,2,200);
+        if (ret<0 && errno==EINTR) continue;
         if (ret<0 || (pair[0].revents&~1) || (pair[1].revents&~1)) return -2;
         u64 now=ms(1);
         if (!now || (last_pulse && now>last_pulse+2000)) return -3;
@@ -387,8 +419,17 @@ int run_queue(int fd,void *qh,int policy,u16 number,int input,u32 *outputs,unsig
         if (!(pair[1].revents&1)) continue;
         u8 data[8192];struct kernel_address sender={0};u32 len=sizeof sender;
         long n=recvfrom(fd,data,sizeof data,MSG_FLAGS,&sender,&len);
-        if (n<20 || n>(long)sizeof data || len!=sizeof sender || sender.pid ||
-            le32(data)!=(u32)n || le16(data+4)!=0x300 || be16(data+18)!=queue_no) return -4;
+        if (n<0 && (errno==EINTR || errno==EAGAIN)) continue;
+        if (n<20 || n>(long)sizeof data || len!=sizeof sender || sender.family!=16 || sender.pid ||
+            le32(data)!=(u32)n) return -4;
+        if (le16(data+4)==2) {
+            int outcome=betterdpi_retired_verdict(data,(size_t)n,queue_no);
+            if (outcome<0) return -4;
+            stats[RETIRED_VERDICTS]++;
+            if (outcome==DROP) stats[RETIRED_DROPS]++;
+            continue;
+        }
+        if (le16(data+4)!=0x300 || be16(data+18)!=queue_no) return -4;
         struct attr a[14]={0};
         if (!parse(data+20,(unsigned)n-20,a,14) || a[1].size!=7) return -5;
         u32 pkt=be32(a[1].data), bytes=0;
@@ -405,8 +446,11 @@ int run_queue(int fd,void *qh,int policy,u16 number,int input,u32 *outputs,unsig
                 memset(r,0,sizeof *r);
                 r->cookie=g->cookie;r->first=now;r->first_ct=be32(event->key.id);
                 r->before=group_forwarded((struct cohort*)g->native);
+                r->start=g->first_pass;
+                r->first_proof=proof_generation((struct cohort*)g->native);
                 memcpy(r->label,g->label,12);stats[HIT_GROUPS]++;
             }
+            r->last_proof=proof_generation((struct cohort*)g->native);
             r->last=now;r->denied+=bytes;r->packets++;
             if (hold_end(m)!=event->last_hold) {
                 event->last_hold=hold_end(m);

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from build_rules import NEXTDNS_ALLOWLIST, add_nextdns, add_reviewed_endpoints, source_revision
-from netify_classify import APP_NAME_MSGIDS, Classifier
+from netify_classify import APP_NAME_MSGIDS, PROTOCOL_NAMES, Classifier
 
 
 RULES = Path(__file__).parent / 'rules/community-rules.json'
@@ -98,6 +98,26 @@ class RulesTest(unittest.TestCase):
         sources = {source['id']: source for source in classifier.rules['sources']}
         self.assertEqual(sources['nextdns-services']['license'], 'MIT')
         self.assertTrue((RULES.parent / sources['nextdns-services']['license_file']).is_file())
+
+    def test_backend_display_names_are_available_in_both_catalogs(self):
+        keys = set(APP_NAME_MSGIDS.values()) | set(PROTOCOL_NAMES.values())
+        for language in ('zh_Hans', 'zh_Hant'):
+            catalog = (RULES.parents[1] / 'po' / language / 'netify-stats.po').read_text()
+            for key in keys | {'Unknown destination', 'Historical domain traffic'}:
+                self.assertIn('msgid ' + json.dumps(key) + '\nmsgstr "', catalog, (language, key))
+
+    def test_archive_needs_no_evidence_cache_or_classifier_reference_cycle(self):
+        import weakref
+        archive = Classifier(RULES, cache_size=256, evidence=False)
+        normal = Classifier(RULES)
+        for native, host, protocol in [('Unknown', 'chatgpt.com', 'TLS'),
+                                       ('netify.apple-icloud', 'icloud.com', 'QUIC'),
+                                       ('Unknown', '192.0.2.1', 'WireGuard')]:
+            self.assertEqual(archive.classify(native, host, protocol), normal.classify(native, host, protocol))
+        self.assertFalse(archive.app_sources or archive.app_evidence or archive._fallbacks)
+        ref = weakref.ref(archive)
+        del archive
+        self.assertIsNone(ref())
 
     def test_translation_metadata_preserves_labels_and_application_identity(self):
         classifier = Classifier(RULES)

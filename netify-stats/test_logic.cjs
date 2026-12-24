@@ -50,7 +50,7 @@ assert(!source.includes('设备总流量'));
 assert(!source.includes('连接小时记录'));
 assert(!source.includes('含路由器自身'));
 const rendered = setup(base()).root;
-assert(walk(rendered).some(node=>node.tag==='option' && node.attrs.value==='168' && text(node)==='最近7天'));
+assert(walk(rendered).some(node=>node.tag==='option' && node.attrs.value==='168' && text(node)==='7 天'));
 assert(source.includes("E('section', { 'class': 'ns-section ns-storage-settings' }"));
 assert(!source.includes("E('summary', {}, '存储设置')"));
 assert(source.includes('white-space:nowrap!important; word-break:keep-all!important;'));
@@ -92,8 +92,8 @@ assert(coverageColumns[2].attrs['aria-label'].includes('Partial observation'));
 assert(coverageUi.root.querySelectorAll('path').every(path=>path.attrs['stroke-dasharray']==='4 4'));
 assert(coverageColumns[2].attrs['aria-label'].includes('Upload 25 B'));
 assert(text(coverageUi.root.querySelector('.ns-trend-scope')).includes('Per minute'));
-assert(text(coverageUi.root.querySelector('.ns-hour-window')).includes('Totals and rankings · All retained records'));
-assert(text(coverageUi.root.querySelector('#ns-trend-window')).includes('Last 60 minutes · chart only'));
+assert.equal(coverageUi.root.querySelector('#ns-hours').value,'168');
+assert.equal(coverageUi.root.querySelector('#ns-trend-window'),null);
 assert(text(coverageUi.root.querySelector('.ns-minute-coverage')).includes('unknown traffic, not zero'));
 coverageColumns[0].attrs.click();
 assert(text(coverageUi.root.querySelector('.ns-trend-selection')).includes('No observation'));
@@ -108,6 +108,14 @@ assert(text(issues.querySelector('.ns-minute-quality')).includes('Some traffic h
 assert(!issues.querySelector('.ns-minute-coverage'));
 assert(issues.querySelectorAll('path').every(path=>path.attrs['stroke-dasharray']==='none'));
 assert(issues.querySelector('.ns-trend-group').attrs.title.includes('Some traffic has no device match'));
+const attributionUi=setup({...coverageData,timeline:[
+ {bucket:start,download:10,upload:3,coverage:'attribution',issue:'device',issues:['device','waiting'],affected_devices:3},
+ {bucket:start+60,download:9,upload:6,coverage:'attribution',issue:'device',affected_devices:2}
+]},{},{locale:'zh-Hans'}).root;
+assert(attributionUi.querySelectorAll('path').every(path=>path.attrs['stroke-dasharray']==='none'));
+assert(text(attributionUi.querySelector('.ns-minute-quality')).includes('设备合计可能偏低'));
+assert(attributionUi.querySelector('.ns-trend-group').attrs.title.includes('3 台设备'));
+assert(!attributionUi.querySelector('.ns-minute-coverage'));
 const connectionUi=setup(base(),{},{locale:'en'});
 assert.equal(text(connectionUi.root.querySelector('#ns-sort').children.find(option=>option.attrs.value==='flows')),'Hourly active connections');
 connectionUi.view.sortSelect.value='flows';connectionUi.view.paint();
@@ -117,7 +125,7 @@ class BackwardClock extends Date {
  toLocaleString() {return String(this.getTime());}
 }
 const futureUi=setup({...base(),clock_anomaly:true,timeline:[{bucket:2200000000,upload:10,download:20}],timeline_resolution_seconds:3600},{},{locale:'en',DateClass:BackwardClock});
-assert(text(futureUi.root.querySelector('.ns-clock-warning')).includes('ahead of the system clock'));
+assert(text(futureUi.root.querySelector('.ns-clock-warning')).includes('Future records are excluded'));
 assert(text(futureUi.root.querySelector('.ns-trend-selection')).includes('2200000000000 — 2200003600000'));
 const sections = walk(rendered);
 assert(sections.findIndex(node=>node.attrs.class==='ns-section ns-trend-section')<sections.findIndex(node=>node.attrs.class==='ns-stat download'));
@@ -131,70 +139,65 @@ const view = new Function('view','rpc','dom','poll','L','E','_',source)(
  view.expandedApps=new Set([...Array.from({length:15},(_,i)=>'old'+i),'current']);
  view.appPage=2;
  await view.refresh();
- assert.deepEqual(JSON.parse(args[6]),['current']);
+ assert.deepEqual(JSON.parse(args[6]),{apps:['current'],wan:false});
  assert.equal(args[2],2);
- assert.equal(args[0],0);
- view.hoursSelect={value:'168'};
- await view.refresh();
  assert.equal(args[0],168);
- view.hoursSelect={value:'0'};
+ assert.equal(args[9],'range');
  await view.load();
- assert.equal(args[0],0);
- assert.equal(args[10],'recent');
- // Changing the chart alone keeps report filters and pagination intact.
- const chartQueries=[];
- const controlled=setup({...coverageData,device_choices:[{mac:'AA:01',name:'Phone'}]},
-  {summary:(...query)=>{chartQueries.push(query);return {...coverageData,hours:query[0],device:query[1],
-   identification:query[7],search:query[8],application:query[9],app_page:query[2],device_page:query[3],
-   timeline_source:'hourly',trend_fallback:query[10]==='recent'?'filtered':undefined};}}, {locale:'en'});
- controlled.view.hoursSelect.value='24';controlled.view.deviceSelect.value='AA:01';
- controlled.view.identificationSelect.value='protocol';controlled.view.searchTerm='example';
- controlled.view.applicationFilter='protocol:tls';controlled.view.appPage=2;controlled.view.devicePage=3;
- let control=controlled.root.querySelector('#ns-trend-window');
- assert.equal(control.value,'recent');
- control.value='range';await control.attrs.change({target:control});
- assert.deepEqual(chartQueries.at(-1).slice(0,4),[24,'AA:01',2,3]);
- assert.deepEqual(chartQueries.at(-1).slice(7),['protocol','example','protocol:tls','range']);
- controlled.view.paint();
- assert.equal(controlled.root.querySelector('#ns-trend-window').value,'range');
- control=controlled.root.querySelector('#ns-trend-window');
- assert(control.disabled);
- assert(text(control.children[0]).includes('Follow report · Last 24 hours'));
- assert(text(controlled.root.querySelector('.ns-trend-fallback')).includes('only support hourly data'));
+ assert.equal(args[0],168);
+ assert.equal(args[9],'range');
+ const wanRequests=[];
+ const deferred=setup({...base(),wan_interfaces:null},{summary:(...params)=>{
+   const expand=JSON.parse(params[6]);wanRequests.push(expand);
+   return {...base(),wan_interfaces:expand.wan?[]:null};
+ }});
+ assert(!deferred.root.querySelector('.ns-accounting-ledger'));
+ const toggle=open=>deferred.root.querySelector('.ns-wan-accounting').attrs.toggle({currentTarget:{open}});
+ await toggle(true);
+ assert.equal(wanRequests.length,1);
+ assert(wanRequests[0].wan);
+ assert(deferred.root.querySelector('.ns-accounting-ledger'));
+ await toggle(true); // Repaint of an open details element cannot trigger a request loop.
+ assert.equal(wanRequests.length,1);
+ await deferred.view.refresh();
+ assert.equal(deferred.root.querySelector('.ns-wan-accounting').attrs.open,'');
+ await toggle(false);await deferred.view.refresh();
+ assert.equal(wanRequests.at(-1).wan,false);
+ assert(!deferred.root.querySelector('.ns-accounting-ledger'));
  const periodQueries=[];
  const rangeUi=setup(coverageData,{summary:(...args)=>{
   periodQueries.push(args);
-  const [hours]=args;
-  return {...coverageData,hours,range_start:hours===1?start+60:start-(hours-1)*3600,range_end:start+180,
-   timeline_source:args[10]==='recent'?'device_minutes':'hourly',
-   timeline_resolution_seconds:args[10]==='recent'?60:3600};
+  const [hours]=args, minute=args[9]==='hour' && hours===1 && !args[7] && !args[8];
+  const first=hours===1?start+60:start-(hours-1)*3600;
+  return {...coverageData,hours,range_start:first,range_end:start+180,timeline_range_start:first,
+   timeline:coverageData.timeline.filter(p=>p.bucket>=first),
+   timeline_source:minute?'device_minutes':'hourly',
+   timeline_resolution_seconds:minute?60:3600};
  }},{locale:'zh-Hans'});
  const period=rangeUi.root.querySelector('#ns-hours');
+ assert.equal(period.value,'168');
+ assert.deepEqual(period.children.map(node=>node.attrs.value),['1','24','168']);
+ assert.equal(rangeUi.root.querySelector('#ns-trend-window'),null);
  period.value='24';await period.attrs.change();
- const chart=()=>rangeUi.root.querySelector('#ns-trend-window');
- assert.equal(periodQueries.at(-1)[10],'range');
- assert.equal(chart().value,'range');
- assert(text(chart().children[0]).includes('跟随统计时段 · 最近24小时'));
- assert(text(rangeUi.root.querySelector('.ns-hour-window')).includes('总量与排行 · 最近24小时'));
- assert(text(rangeUi.root.querySelector('.ns-trend-scope')).includes('每小时'));
- chart().value='recent';await chart().attrs.change({target:chart()});
+ assert.equal(rangeUi.view.currentData.timeline_source,'hourly');
  assert.equal(periodQueries.at(-1)[0],24);
- assert.equal(periodQueries.at(-1)[10],'recent');
- assert.equal(chart().value,'recent');
+ assert(text(rangeUi.root.querySelector('.ns-hour-window')).includes('24 小时'));
+ assert(text(rangeUi.root.querySelector('.ns-trend-scope')).includes('每小时'));
  period.value='1';await period.attrs.change();
- assert.equal(chart().value,'range');
- assert.equal(periodQueries.at(-1)[10],'recent');
+ assert.equal(rangeUi.view.currentData.timeline_source,'device_minutes');
  assert.equal(rangeUi.root.querySelectorAll('.ns-trend-group').length,2);
  assert(!rangeUi.root.querySelector('.ns-trend-gap'));
  assert(rangeUi.root.querySelector('.ns-minute-coverage'));
- assert.equal(rangeUi.view.currentData.timeline.length,3);
- assert(text(chart().children[0]).includes('本小时'));
+ assert.equal(rangeUi.view.currentData.timeline.length,2);
  await rangeUi.view.refresh();
- assert.equal(chart().value,'range');
  assert.equal(rangeUi.root.querySelectorAll('.ns-trend-group').length,2);
- const archiveUi=setup({...coverageData,hours:0,history_compacted:true},{},{locale:'zh-Hant'});
- assert(text(archiveUi.root.querySelector('#ns-trend-window')).includes('全部保留明細'));
- assert(text(archiveUi.root.querySelector('.ns-hour-window')).includes('全部保留紀錄'));
+ rangeUi.view.searchInput.value='chatgpt';
+ await rangeUi.view.changeFilters(true);
+ assert.equal(periodQueries.at(-1)[0],1);
+ assert.equal(rangeUi.view.currentData.timeline_source,'hourly');
+ period.value='168';await period.attrs.change();
+ assert.equal(periodQueries.at(-1)[0],168);
+ assert.equal(periodQueries.at(-1)[7],'chatgpt');
  assert(!source.includes('最多7天'));
  assert(!source.includes('展开查看设备与网站'));
  assert(!source.includes('点击一项，查看对应设备和访问目标'));
@@ -207,11 +210,11 @@ for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
   archived_total:{upload:1024,download:2048},
   applications:[{id:'archive:domain',name:'Historical domain traffic',name_i18n:'Historical domain traffic',
    source_type:'archived_domain',has_archived_data:true,upload:1024,download:2048,flows:1}], app_count:1};
- const {root} = setup(data, {}, {locale});
+ const {root} = setup(data, {}, {locale,expanded:['archive:domain']});
  assert(root.querySelector('.ns-archive-notice'));
  assert(text(root.querySelector('.ns-archive-totals')).includes('2'));
  assert(root.querySelector('.ns-archive-detail'));
  const recent = setup({...data,hours:168,archive_included:false}, {}, {locale}).root;
- assert(recent.querySelector('.ns-archive-notice'));
+ assert.equal(recent.querySelector('.ns-archive-notice'),null);
  assert.equal(recent.querySelector('.ns-archive-totals'),null);
 }

@@ -80,9 +80,41 @@ class ClassificationTest(unittest.TestCase):
             self.assertTrue(missing.error)
             self.assertEqual(missing.classify('Unknown', '2001:db8::1', 'WireGuard'), 'protocol:vpn')
 
+    def test_provider_is_not_a_tenant_and_only_specific_services_override_it(self):
+        c = Classifier(RULES)
+        for native, host, expected in (
+                ('netify.cloudflare', 'unknown.example', 'infrastructure:cloudflare'),
+                ('netify.amazon-aws', '192.0.2.1', 'infrastructure:aws'),
+                ('netify.akamai', 'unknown.example', 'infrastructure:akamai'),
+                ('Unknown', 'tenant.tencentcos.cn', 'infrastructure:qcloud'),
+                ('Unknown', 'example.alicdn.com', 'infrastructure:aliyun'),
+                ('Unknown', 'tenant.bcebos.com', 'infrastructure:baidu'),
+                ('Unknown', 'cdn.qq.com', 'organization:tencent'),
+                ('netify.bytedance', 'unknown.example', 'organization:bytedance'),
+                ('netify.cloudflare', 'chatgpt.com', 'community:openai'),
+                ('netify.apple-mail', 'icloud.com', 'netify.apple-mail'),
+                ('netify.icloud-private-relay', 'icloud.com', 'netify.icloud-private-relay'),
+                ('netify.apple-icloud', 'icloud.com', 'community:icloud'),
+                ('netify.apple-itunes', 'itunes.apple.com', 'community:itunes'),
+                ('netify.ntp', 'time.apple.com', 'protocol:ntp'),
+                ('netify.tencent', 'www.weixin.qq.com.', 'community:wechat')):
+            with self.subTest(native=native,host=host):
+                key = c.classify(native, host, 'TLS')
+                self.assertEqual(key, expected)
+                self.assertEqual(c.describe_metadata(key)['application_identified'],
+                                 expected.startswith(('community:', 'netify.')))
+                self.assertEqual(c.classify(native, host, 'WireGuard'), 'protocol:vpn')
+        for host in ('notweixin.qq.com', 'weixin.qq.com.evil.example', 'weixin.qq.com..',
+                     'x' * 64 + '.weixin.qq.com', '-bad.wechat.com'):
+            self.assertNotEqual(c.classify('Unknown', host), 'community:wechat')
+        c.rules['exact']['shared.qq.com'] = ['tencent', 'wechat']
+        self.assertEqual(c.classify('Unknown', 'shared.qq.com'), 'domain:shared.qq.com')
+        self.assertEqual(c.classify('netify.cloudflare', 'shared.qq.com'), 'infrastructure:cloudflare')
+
     def test_shared_infrastructure_is_not_counted_as_an_identified_app(self):
         classifier = Classifier(RULES)
         for host, provider in (('tenant.cloudfront.net', 'aws'), ('bucket.s3.amazonaws.com', 'aws'),
+                               ('tenant.oss-enet.aliyuncs.com', 'aliyun'), ('tenant.cmecloud.cn', 'chinamobile'),
                                ('tenant.workers.dev', 'cloudflare'), ('tenant.azurewebsites.net', 'azure'),
                                ('tenant.akamaized.net', 'akamai'), ('tenant.myqcloud.com', 'qcloud')):
             with self.subTest(host=host):

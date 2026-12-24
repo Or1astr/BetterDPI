@@ -52,7 +52,7 @@ def run(*command, text=None):
     subprocess.run(command, input=text, text=True, check=True, timeout=5)
 
 
-def endpoint(client, pipe):
+def endpoint(client, pipe, shared=False):
     isolate()
     pipe.send(b'ready')
     if pipe.recv(16) != b'start':
@@ -66,6 +66,9 @@ def endpoint(client, pipe):
     run('ip', 'route', 'add', 'default', 'via', '192.0.2.1' if client else '198.51.100.1')
     streams = []
     for i, peer in enumerate(PEERS):
+        if shared and client and i:
+            streams.append(streams[0])
+            continue
         if not client:
             run('ip', 'addr', 'add', peer+'/32', 'dev', 'lo')
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -82,7 +85,8 @@ def endpoint(client, pipe):
         if count:
             for _ in range(count):
                 for i in range(offset, offset+width):
-                    streams[i].sendto(b'L'*1200, (PEERS[i] if client else CLIENT, (44000 if client else 41000)+i))
+                    dest = (PEERS[i], 44000+i) if client else (CLIENT, 41000 if shared else 41000+i)
+                    streams[i].sendto(b'L'*1200, dest)
                 time.sleep(.001)
             pipe.send(b'ok')
         else:
@@ -98,13 +102,13 @@ def endpoint(client, pipe):
 
 
 @contextlib.contextmanager
-def side(client):
+def side(client, shared=False):
     parent, child = socket.socketpair()
     pid = os.fork()
     if not pid:
         parent.close()
         try:
-            endpoint(client, child)
+            endpoint(client, child, shared)
         except BaseException:
             import traceback
             traceback.print_exc()
@@ -281,9 +285,28 @@ add rule inet {table} forward ct id vmap @by_id
 '''
     rule = fw.lease_script('resume', 'lan14', x['tuple'], x['id'], 15, 'original', wan,
                            count_connection=True, growth_limits=primary, handoff=True, bursts=bursts)
+    # The new fixed growth rules have no latched "live" state. Check them
+    # using real post-GET increments and packets received by the remote side.
+    from anti_pcdn.fast import strong_growth_limits
+    for index, seconds in ((1, fw.GROWTH_GATE_SECONDS), (2, fw.HANDOFF_LEASE_SECONDS)):
+        member = m.conntrack.lookup(flow(index))
+        up, down = member['upload_bytes'], member['download_bytes']
+        limits = strong_growth_limits(up, down, up, down)
+        assert limits == (up + 16384, down + 1024)
+        rule += fw.lease_script('fixed%d' % index, 'lan14', member['tuple'], member['id'],
+                                seconds, 'original', wan, count_connection=True, growth_limits=limits)
     run('nft', '-c', '-f', '-', text=base+rule)
     run('nft', '-f', '-', text=base+rule)
+    assert send(client, remote, 20, 2, 1)[1:3] == [13, 13]
+    # Reply traffic is never dropped. A single full reverse datagram ends
+    # the low-diversity gate even before its five-second timeout.
+    assert send(remote, client, 1, 1, 1)[1] == 1
+    assert send(client, remote, 3, 2, 1)[1:3] == [3, 0]
     time.sleep(5.35)
+    assert send(client, remote, 3, 2, 1)[1:3] == [3, 0]
+    assert send(remote, client, 1, 1, 2)[2] == 1
+    assert send(client, remote, 3, 1, 2)[2] == 3
+    print('Fixed upload gates and direction reversal passed', flush=True)
     assert send(remote, client, 2, 1)[0] == 2
     passed = send(client, remote, 150, 1)[0]
     assert passed == 53
@@ -292,17 +315,119 @@ add rule inet {table} forward ct id vmap @by_id
     print('Delayed gate, reverse traffic, withdrawal, allowlist, mark and bypass passed')
 
 
+def short_rule_check(client, remote, wan):
+    """Use fixture DPI identities, actual CT samples, actual map readback and real UDP delivery."""
+    from anti_pcdn import fast
+    from anti_pcdn.config import validate
+    from anti_pcdn.firewall import Firewall
+
+    # Only the disposable veth represents WAN in this namespace. Do not
+    # consult physical-interface discovery or change system fw4 settings.
+    run('nft', '-f', '-', text='''add table inet fw4
+add chain inet fw4 forward { type filter hook forward priority 0; policy accept; }
+add chain inet fw4 accept_to_wan
+add rule inet fw4 forward ct state established,related counter
+add rule inet fw4 accept_to_wan oifname "wan14" accept
+''')
+    cfg = validate(dict(enabled=True, mode='auto', interface='lan14'))
+    observer = fast.FastObserver(cfg)
+    def audit(kind, wall, lease, **fields):
+        if kind == 'first_drop':
+            assert fields['direction'] == 'upload'
+            observer.confirm_upload(lease, time.monotonic())
+        return True
+    fw = Firewall(resolve_wan=lambda name: wan if name == 'wan14' else None, audit=audit)
+    def sample(rows):
+        now = time.monotonic()
+        observer.poll(rows, now)
+        assert not observer.error, observer.error
+        return observer.candidates(time.monotonic(), rows)
+
+    def upload(count, offset, batch):
+        rows = [dict(flow(i), sport=41000, id='peer%d' % i, interface='lan14',
+                     protocol='Unknown', application='', host='', scope='scope',
+                     group='fixture', guards=[], closed=False) for i in range(offset, offset+count)]
+        assert sum(send(client, remote, 2, count, offset)) == 2*count
+        assert sum(send(remote, client, 1, count, offset)) == count
+        assert not sample(rows)
+        for _ in range(3):
+            # Drain the receiver in small batches even with a small SO_RCVBUF.
+            for packets in (min(batch, 100), max(batch-100, 0)):
+                if packets:
+                    assert sum(send(client, remote, packets, count, offset)) == packets*count
+            assert sum(send(remote, client, 1, count, offset)) == count
+            time.sleep(.4)
+            actions = sample(rows)
+        return rows, sorted(actions, key=lambda r:r['dport'])
+
+    def exercise(actions, offset, expected):
+        for row in actions:
+            lease = fw.install(row, 30, time.monotonic())
+            assert lease and lease['ct_id'] == row['ct_id'], fw.error
+            observer.track_lease(row, lease)
+            observer.suppress(row, lease['expires'])
+        delivered = send(client, remote, 24, len(actions), offset)
+        assert delivered[offset:offset+len(actions)] == [expected]*len(actions), delivered
+        assert fw.sample_drops(), fw.drop_counter_error
+        assert all(fw.leases[row['id']]['drop_first'] == {'upload'} for row in actions)
+        return sum(delivered)*SIZE
+
+    _, actions = upload(3, 0, 200)
+    assert len(actions) == 3 and all(r['threshold_basis'] == fast.BALANCED for r in actions)
+    delivered = exercise(actions, 0, 13)
+    assert not observer.confirmed and not observer.resume_hints
+    assert sum(send(remote, client, 1, 3)) == 3
+    assert sum(send(client, remote, 3, 3)) == 9
+    print('Three networks, measured and delivered until first drops',
+          actions[0]['metrics']['upload'], delivered, flush=True)
+    assert fw.clear()
+    # Four independent receivers establish the original hit. All previously
+    # transmitted bytes are baselines for this fresh observer.
+    observer = fast.FastObserver(cfg)
+    _, actions = upload(4, 0, 160)
+    assert len(actions) == 4
+    exercise(actions[:1], 0, 0)
+    group = actions[0]['cohort']
+    assert group in observer.resume_hints and observer.inline_proofs(time.monotonic())
+    deadline = observer.confirmed[group]['expires']
+    print('Four networks confirmed, waiting for actual expiry', flush=True)
+    while time.monotonic() <= deadline:
+        time.sleep(1)
+        fw.expire(time.monotonic())
+        sample([])
+    assert not observer.confirmed and not observer.inline_proofs(time.monotonic()) and not fw.leases
+    _, actions = upload(3, 4, 40)
+    assert len(actions) == 3 and all(r['threshold_basis'] == fast.RESUMED for r in actions)
+    delivered = exercise(actions, 4, 13)
+    assert not observer.confirmed
+    print('Three new networks after expiry, measured and delivered until first drops',
+          actions[0]['metrics']['upload'], delivered, flush=True)
+    # Remaining time is rounded down by nft. In the last fractional second
+    # an explicitly released connection must pass while its siblings still drop.
+    first = fw.leases[actions[0]['id']]
+    delay = first['submitted_at'] + first['packet_growth']['seconds'] - time.time() - .65
+    assert delay > 0
+    time.sleep(delay)
+    assert fw.release(first['id'], time.monotonic(), 'protection_updated'), fw.error
+    assert send(client, remote, 40, 3, 4)[4:7] == [40, 0, 0]
+    print('Final-second withdrawal passed all 40 packets on the released connection', flush=True)
+    assert fw.clear()
+
+
 def main():
     if sys.platform != 'linux' or sys.flags.optimize or len(sys.argv) > 2:
-        raise SystemExit('Use Linux python3 without -O. Optional argument: absolute inline.so path.')
+        raise SystemExit('Use Linux python3 without -O, with an optional inline.so path or --short-rules.')
     isolate()
     m = load_backend()
-    library = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) == 2 else m.LIB
+    short = sys.argv[1:] == ['--short-rules']
     Path('/proc/sys/net/ipv4/ip_forward').write_text('1')
     Path('/proc/sys/net/netfilter/nf_conntrack_acct').write_text('1')
-    with side(True) as client, side(False) as remote:
+    with side(True, short) as client, side(False, short) as remote:
         run('ip', 'route', 'add', '198.18.0.0/15', 'via', '198.51.100.2')
         wan = socket.if_nametoindex('wan14')
+        if short:
+            return short_rule_check(client, remote, wan)
+        library = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) == 2 else m.LIB
         inline_check(m, library, client, remote, wan)
         fallback_check(m, client, remote, wan)
 

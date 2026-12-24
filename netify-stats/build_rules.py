@@ -29,7 +29,11 @@ NEXTDNS_ALLOWLIST = {
 # category, its includes, or a shared hosting suffix as an application.
 REVIEWED_DLC_SERVICES = {
     'category-ai-cn': {
-        'qwen': ('Qwen', ('qianwen.com', 'qianwenai.com', 'qwen.ai', 'qwenlm.ai', 'tongyi.com')),
+        'rwkv': ('RWKV', ('rwkv.cn', 'rwkv.com')),
+        'dumate': ('DuMate', ('dumate.cn',)),
+        'antafu': ('Ant Afu', ('antafu.com', 'antaq.com')),
+        'miaoda': ('Miaoda', ('appmiaoda.com', 'miaoda.cn')),
+        'qwen': ('Qwen', ('qianwen.com', 'qianwenai.com', 'tongyi.com')),
         'kimi': ('Kimi / Moonshot', ('kimi.com', 'moonshot.cn')),
         'zhipu': ('Zhipu / GLM', ('bigmodel.cn', 'chatglm.cn', 'z.ai', 'zhipuai.cn', 'zhipucn.com')),
         'minimax': ('MiniMax / Hailuo', ('hailuoai.com', 'minimaxi.com', 'xingyeai.com')),
@@ -41,6 +45,16 @@ REVIEWED_DLC_SERVICES = {
         'codebuddy': ('CodeBuddy / WorkBuddy', ('codebuddy.cn', 'workbuddy.cn')),
     },
     'category-ai-!cn': {
+        'qwen': ('Qwen', ('qwen.ai', 'qwen.com', 'qwenlm.ai')),
+        'coderabbit': ('CodeRabbit', ('coderabbit.ai',)),
+        'deepwiki': ('DeepWiki', ('deepwiki.com', 'deepwiki.org')),
+        'suno': ('Suno', ('suno.ai', 'suno.com')),
+        'copilot': ('Microsoft Copilot', ('copilot.com', 'copilot.microsoft.com', 'copilot.cloud.microsoft')),
+        'kiro': ('Kiro', ('kiro.dev',)),
+        'openclaw': ('OpenClaw', ('openclaw.ai',)),
+        'cline': ('Cline', ('cline.bot',)),
+        'context7': ('Context7', ('context7.com',)),
+        'langchain': ('LangChain', ('langchain.com',)),
         'kimi': ('Kimi / Moonshot', ('kimi.ai', 'moonshot.ai')),
         'minimax': ('MiniMax / Hailuo', ('minimax.io',)),
         'midjourney': ('Midjourney', ('midjourney.com',)),
@@ -99,10 +113,13 @@ def source_revision(source, revision):
     return revision
 
 
+PINNED_NEXTDNS = '4b73ad9798dc4f75842c9e21c1c45b04be524412'
+
+
 def add_nextdns(source, exact, suffix, labels):
     added = {}
     for service, (tag, allowlist) in NEXTDNS_ALLOWLIST.items():
-        domains = set((source / 'services' / service).read_text().splitlines())
+        domains = set(allowlist) if source is None else set((source / 'services' / service).read_text().splitlines())
         for domain in allowlist:
             if domain not in domains:
                 raise ValueError('reviewed domain missing from pinned NextDNS source: ' + domain)
@@ -134,7 +151,7 @@ def add_reviewed_endpoints(compiled):
     })
 
 
-def build(source, destination, revision=None, nextdns_source=None, nextdns_revision=None):
+def build(source, destination, revision=None, nextdns_source=None, nextdns_revision=None, *, pinned_nextdns=False):
     revision = source_revision(source, revision)
     exact, suffix, labels = {}, {}, {}
     skipped = 0
@@ -163,8 +180,10 @@ def build(source, destination, revision=None, nextdns_source=None, nextdns_revis
                 'revision': revision, 'license': 'MIT', 'license_file': 'COMMUNITY-LICENSE',
                 'rules': len(exact) + len(suffix)}]
     extra = {}
-    if nextdns_source is not None:
-        nextdns_revision = source_revision(nextdns_source, nextdns_revision)
+    if pinned_nextdns and (nextdns_source is not None or nextdns_revision is not None):
+        raise ValueError('Choose a new NextDNS checkout or the bundled reviewed subset')
+    if nextdns_source is not None or pinned_nextdns:
+        nextdns_revision = PINNED_NEXTDNS if pinned_nextdns else source_revision(nextdns_source, nextdns_revision)
         extra = add_nextdns(nextdns_source, exact, suffix, labels)
         sources.append({'id': 'nextdns-services', 'name': 'NextDNS services',
                         'repo': 'https://github.com/nextdns/services',
@@ -183,8 +202,10 @@ def build(source, destination, revision=None, nextdns_source=None, nextdns_revis
     blob = json.dumps(compiled, ensure_ascii=False, separators=(',', ':')).encode()
     (destination / 'community-rules.json').write_bytes(blob)
     (destination / 'COMMUNITY-LICENSE').write_bytes((source / 'LICENSE').read_bytes())
-    if nextdns_source is not None:
-        (destination / 'NEXTDNS-LICENSE').write_bytes((nextdns_source / 'LICENSE').read_bytes())
+    if nextdns_source is not None or pinned_nextdns:
+        license_path = (Path(__file__).parent/'rules'/'NEXTDNS-LICENSE' if pinned_nextdns
+                        else nextdns_source/'LICENSE')
+        (destination/'NEXTDNS-LICENSE').write_bytes(license_path.read_bytes())
     print(json.dumps({'revision': revision, 'rules': len(compiled['exact'])+len(compiled['suffix']),
                       'sources': sources, 'bytes': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()}))
 
@@ -194,7 +215,8 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     parser.add_argument('--revision', help='full DLC commit when using an extracted archive')
+    parser.add_argument('--pinned-nextdns', action='store_true', help='reuse previously reviewed NextDNS allowlist')
     parser.add_argument('--nextdns-source', type=Path, help='optional pinned NextDNS services checkout')
     parser.add_argument('--nextdns-revision', help='full NextDNS commit when using an extracted archive')
     args = parser.parse_args()
-    build(args.source, args.destination, args.revision, args.nextdns_source, args.nextdns_revision)
+    build(args.source, args.destination, args.revision, args.nextdns_source, args.nextdns_revision, pinned_nextdns=args.pinned_nextdns)

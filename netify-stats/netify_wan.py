@@ -5,7 +5,7 @@ import hashlib
 import string
 import time
 
-from netify_classify import PROTOCOL_ALIASES, PROTOCOL_LOOKUP
+from netify_classify import PROTOCOL_ALIASES, PROTOCOL_LOOKUP, protocol_rank
 
 CATEGORIES = ('forwarded', 'proxy', 'tunnel', 'router', 'unattributed')
 PROXY_PROCESSES = frozenset(('clash', 'mihomo', 'sing-box', 'xray', 'v2ray',
@@ -111,7 +111,7 @@ class WanAccounting:
             PRIMARY KEY(interface,digest)) WITHOUT ROWID''')
         db.execute('CREATE INDEX temp.wan_cursor_age ON wan_cursors(updated)')
 
-    def evicted_identity(self, interface, digest, now, mark=False, birth=0):
+    def evicted_identity(self, interface, digest, now, birth=0, *, evicted_seen=None):
         # Four hourly Bloom filters have no false negatives for evicted guards
         # within the accepted report window. Expired reports are rejected
         # separately, so memory remains bounded without allowing old replays.
@@ -121,19 +121,29 @@ class WanAccounting:
         for old in tuple(self.evicted):
             if old < hour-3:
                 del self.evicted[old]
-        # Unknown births conflict with every generation. A verified new
-        # connection may reuse a digest without inheriting the old guard.
-        identities = ('any', birth) if mark else ((birth, 0) if birth else ('any',))
+        if evicted_seen is not None:
+            if hour not in self.evicted:
+                self.evicted[hour] = (0, bytearray(131072))
+            latest, bits = self.evicted[hour]
+            self.evicted[hour] = (max(latest, evicted_seen), bits)
+            identities = ('any', birth)
+        else:
+            # A connection cannot have contributed before its own birth.
+            # Keep a report-time ceiling per filter, independent of the time
+            # the cursor was evicted. Undated reports still check all guards.
+            guards = [bits for latest, bits in self.evicted.values() if not birth or birth <= latest]
+            if not guards:
+                if self.evicted:
+                    self.stats['capacity_fresh_identities'] = self.stats.get('capacity_fresh_identities',0)+1
+                return False
+            identities = (birth, 0) if birth else ('any',)
         for generation in identities:
             raw = hashlib.blake2b((interface+'\0'+digest+'\0'+str(generation)).encode(),digest_size=12).digest()
             positions = [int.from_bytes(raw[i:i+4],'little') % (8*131072) for i in (0,4,8)]
-            if mark:
-                if hour not in self.evicted:
-                    self.evicted[hour] = bytearray(131072)
-                bits = self.evicted[hour]
+            if evicted_seen is not None:
                 for position in positions:
                     bits[position//8] |= 1 << (position%8)
-            elif any(all(bits[p//8] & (1 << (p%8)) for p in positions) for bits in self.evicted.values()):
+            elif any(all(bits[p//8] & (1 << (p%8)) for p in positions) for bits in guards):
                 return True
         return False
 
@@ -157,9 +167,8 @@ class WanAccounting:
         if old.get('first_seen_at') and kept.get('first_seen_at') and kept['first_seen_at'] < old['first_seen_at']:
             return
         if old.get('first_seen_at') == kept.get('first_seen_at'):
-            generic = ('', 'unknown', 'unclassified', 'tcp', 'udp')
-            if (old.get('detected_protocol_name','').strip().casefold() not in generic
-                    and kept.get('detected_protocol_name','').strip().casefold() in generic):
+            if protocol_rank(old.get('detected_protocol_name', '')) > protocol_rank(
+                    kept.get('detected_protocol_name', '')):
                 kept.pop('detected_protocol_name',None)
             old.update(kept)
             kept = old
@@ -218,12 +227,18 @@ class WanAccounting:
         if not isinstance(interface, str) or not interface or len(interface) > 64 or not isinstance(digest, str) or not digest or len(digest) > 128:
             raise ValueError('Invalid WAN event identity')
         upload, download = _counter(flow.get('local_bytes', 0)), _counter(flow.get('other_bytes', 0))
-        if message.get('type') == 'flow_purge' and (interface, digest) in self.metadata:
+        metadata = self.metadata.get((interface, digest), {})
+        if message.get('type') == 'flow_purge' and metadata:
+            birth = metadata.get('first_seen_at', 0)
+            seen = _counter(flow.get('last_seen_at', 0))
+            reported = _counter(flow.get('first_seen_at', 0))
+            if birth and (reported and reported != birth or seen and seen < birth):
+                record_skip(self.stats, 'counter_regressions', upload, download)
+                return
             self.closed[(interface, digest)] = None
         if upload+download == 0:
             return
         now = int(time.time()) if now is None else now
-        metadata = self.metadata.get((interface,digest), {})
         if metadata:
             self.metadata.move_to_end((interface,digest))
         birth = metadata.get('first_seen_at', 0)
@@ -276,7 +291,7 @@ class WanAccounting:
                 events=events+1,reported_seen=MAX(reported_seen,excluded.reported_seen)''',
                 (when//3600*3600,interface,category,evidence,device,peer,protocol,upload,download,1,seen))
             if previous is None and self.cursor_count >= CURSOR_LIMIT:
-                evictions = self.db.execute('''SELECT interface,digest,birth FROM temp.wan_cursors
+                evictions = self.db.execute('''SELECT interface,digest,birth,seen FROM temp.wan_cursors
                     ORDER BY updated LIMIT 256''').fetchall()
                 self.db.executemany('DELETE FROM temp.wan_cursors WHERE interface=? AND digest=?',
                                     (row[:2] for row in evictions))
@@ -293,8 +308,8 @@ class WanAccounting:
             raise
         self.cursor_count += int(previous is None) - len(evictions)
         self.stats['cursor_evictions'] += len(evictions)
-        for old_interface, old_digest, old_birth in evictions:
-            self.evicted_identity(old_interface, old_digest, now, mark=True, birth=old_birth)
+        for old_interface, old_digest, old_birth, old_seen in evictions:
+            self.evicted_identity(old_interface, old_digest, now, old_birth, evicted_seen=old_seen)
         self.stats['missing_delta_bytes'] += gap
         delay = max(0, now-report_seen//1000)
         self.stats['max_report_delay_seconds'] = max(self.stats['max_report_delay_seconds'],delay)
@@ -338,9 +353,11 @@ def query_wan(db, start, end, now):
     result = {}
     for interface, category, evidence, device, peer, protocol, up, down, events, archived in reports:
         archived = bool(archived)
-        item = result.setdefault(interface, dict(name=interface,upload=0,download=0,events=0,
-            categories={key:dict(upload=0,download=0) for key in CATEGORIES}, details=[], archived=False,
-            direction_unconfirmed_bytes=0))
+        item = result.get(interface)
+        if item is None:
+            item = result[interface] = dict(name=interface, upload=0, download=0, events=0,
+                categories={key: dict(upload=0, download=0) for key in CATEGORIES},
+                details=[], archived=False, direction_unconfirmed_bytes=0)
         item['upload'] += up
         item['download'] += down
         item['events'] += events
@@ -354,11 +371,17 @@ def query_wan(db, start, end, now):
         item['archived'] |= archived
         if evidence in ('missing_metadata','direction_unconfirmed'):
             item['direction_unconfirmed_bytes'] += up+down
-        item['details'].append(dict(category=category,evidence=evidence,device=device,peer=peer,
-                                   protocol=protocol,upload=up,download=down,archived=archived))
-        # Keep only the top 10 evidence samples, not a full Python endpoint map.
-        item['details'].sort(key=lambda r:(-r['upload']-r['download'],r['peer'],r['category']))
-        del item['details'][10:]
+        # All groups contribute to totals. Only materialize a detail row
+        # if it enters the top ten. Stable ties retain the first ten.
+        details = item['details']
+        if len(details) == 10:
+            tail = details[-1]
+            if (-up-down, peer, category) >= (-tail['upload']-tail['download'], tail['peer'], tail['category']):
+                continue
+        details.append(dict(category=category,evidence=evidence,device=device,peer=peer,
+                            protocol=protocol,upload=up,download=down,archived=archived))
+        details.sort(key=lambda r: (-r['upload']-r['download'], r['peer'], r['category']))
+        del details[10:]
     for item in result.values():
         # Hourly evidence is useful for locating short bursts; archived history
         # is intentionally excluded because no dates can be reconstructed.

@@ -30,10 +30,17 @@ uint64_t accepted_prefix(struct cohort *, struct member *, uint64_t now_ms,
 uint64_t group_forwarded(const struct cohort *);
 /* Proof comes from a separate verified upload hit, never a traffic total. */
 void handoff_deadline(struct cohort *, uint64_t until);
+/* The queue supplies its own monotonic clock even during packet silence. */
+void refresh_handoff(struct cohort *, uint64_t now_ms, uint64_t until);
 enum hit_type { INITIAL_HIT = 1, RECHECK_HIT = 2, HANDOFF_HIT = 4 };
 unsigned int last_hit_type(const struct member *);
 uint64_t hold_end(const struct member *);
 int direction_released(const struct member *);
+/* Pure diagnostics. Categories partition post-hit passes, never grant permission. */
+enum pass_reason { NO_PROOF, EXPIRED_PROOF, SMALL_PACKET, REVERSED_MEMBER,
+                   RETURN_RATIO, MEMBER_WARMUP, RECHECK_WAIT, PASS_REASONS };
+unsigned int last_pass_reason(const struct member *);
+uint64_t proof_generation(const struct cohort *);
 int bind_member(struct cohort *group, struct member *member, uint64_t cookie,
                 uint64_t key, uint64_t network, uint32_t ports, uint64_t now_ms);
 /* 1 = reject the current uplink packet, 0 = allow. The caller supplies

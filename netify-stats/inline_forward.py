@@ -20,10 +20,10 @@ if __name__ == '__main__':
 from anti_pcdn import conntrack
 from anti_pcdn.audit import append_journal, json_line
 from anti_pcdn.config import domain_matches, load
-from anti_pcdn.engine import Engine, remote_endpoint, transport_guard
+from anti_pcdn.engine import Engine
 from anti_pcdn.fast import policy_id
 from anti_pcdn.firewall import Firewall, capability, objects
-from anti_pcdn.runtime import project
+from anti_pcdn.runtime import project, wan_veto
 from anti_pcdn.scoring import fast_score
 from betterdpi_files import write_snapshot, runtime_directory
 
@@ -49,6 +49,14 @@ RECEIPT_KEYS = ('generation first_ms last_ms before after late uncertain denied 
                 'flows rechecks assisted first_ct last_ct last_start_ms last_hold_ms').split()
 
 
+# R14.3 adds interval and release diagnostics. Continue to accept R14.2
+# reports during independent upgrades of the wrapper and native library.
+RECEIPT_V3 = struct.Struct('=30Q12s4x')
+RECEIPT_V3_KEYS = RECEIPT_KEYS + (
+    'start_ms after60 late60 uncertain60 pass_unconfirmed pass_expired pass_small '
+    'pass_reversed pass_ratio pass_warmup pass_recheck first_proof last_proof pre_late').split()
+
+
 class GroupJournal:
     """Cumulative snapshots. Never sum successive rows of the same generation."""
     def __init__(self, session, path=ROOT/'inline-actions.jsonl'):
@@ -56,26 +64,30 @@ class GroupJournal:
         self.path = str(path)
         self.saved = {}
         self.written = self.errors = 0
+        self.patch = 3  # Last V3 layout without an exported version.
 
     def capture(self, raw, force=False):
-        if len(raw) != 32*RECEIPT.size:
+        layout, keys = (RECEIPT_V3, RECEIPT_V3_KEYS) if len(raw) == 32*RECEIPT_V3.size else (RECEIPT, RECEIPT_KEYS)
+        if len(raw) != 32*layout.size:
             raise ValueError('invalid native report')
+        if layout is RECEIPT:
+            self.patch = 2
         now, wall = time.monotonic(), time.time()
         active = set()
         batch, saved = [], {}
-        for values in RECEIPT.iter_unpack(raw):
+        for values in layout.iter_unpack(raw):
             generation = values[0]
             if not generation:
                 continue
             active.add(generation)
-            row = dict(zip(RECEIPT_KEYS, values[:-1]))
+            row = dict(zip(keys, values[:-1]))
             stamp = row['flows'], row['rechecks'], row['assisted']
-            state = row['last_ms'], row['denied'], row['after'], row['late'], row['uncertain']
+            state = row['last_ms'], row['denied'], row['after'], row['late'], row['uncertain'], row.get('pre_late', 0)
             previous = self.saved.get(generation)
             if previous and previous[0] == stamp and (previous[1] == state or
                     not force and now-previous[2] < 10):
                 continue
-            row.update(session=self.session, group=values[-1].hex(), revision=14,
+            row.update(session=self.session, group=values[-1].hex(), revision=14, patch=self.patch,
                        timestamp=round(wall,3), monotonic_ms=int(now*1000))
             batch.append(json_line(row))
             saved[generation] = stamp, state, now
@@ -249,12 +261,19 @@ class Queue:
         self.child.close()
 
 
+def socket_key(row):
+    # The policy owns one LAN interface. Link-layer aliases on a bridge
+    # must not allow a protected socket to be bound under a different MAC.
+    return row['ip'], row['proto'], row['sport']
+
+
 class Policy:
     """Follow Netify events independently of the statistics writer and full CT dump."""
     def __init__(self,cfg,queue):
         self.cfg,self.queue=cfg,queue
         self.engine=Engine(cfg)
         self.bound={}
+        self.grant_owners = {}
         self.pending={}
         self.metrics=collections.Counter()
         self.peers=collections.OrderedDict()
@@ -297,12 +316,14 @@ class Policy:
         self.support = b''
         self.metrics['assisted_groups'] = 0
         self.bound.clear()
+        self.grant_owners.clear()
         self.pending.clear()
 
     def remove(self,token,reason=VETO):
         previous=self.bound.pop(token,None)
         self.pending.pop(token,None)
         if previous:
+            self.grant_owners.pop(previous[0], None)
             if reason == VETO:
                 self.vetoes[previous[1]['cohort']] = int(time.monotonic()*1000)
                 if len(self.vetoes) > 1024:
@@ -314,16 +335,34 @@ class Policy:
 
     def protect(self,row):
         if not row:return
-        source=(row['mac'],row['ip'],row['proto'],row['sport'])
-        self.protected[source]=time.monotonic()+4
+        source = socket_key(row)
+        self.protected[source] = time.monotonic() + 4
         if len(self.protected)>2048:
             self.clear()
             raise RuntimeError('protection_capacity')
-        for token,(_,old,_) in tuple(self.bound.items()):
-            if (row['id']==old['id'] or
-                    row['mac']==old['mac'] and row['ip']==old['ip'] and row['proto']==old['proto']
-                    and (row['sport']==old['sport'] or (row['peer'],row['dport'])==(old['peer'],old['dport']))):
+        for token, (_, _, sock) in tuple(self.pending.items()):
+            if sock == source:
+                self.pending.pop(token, None)
+        for token, (_, old, _) in tuple(self.bound.items()):
+            if (row['id'] == token or socket_key(old) == source or
+                    row['mac'] == old['mac'] and row['ip'] == old['ip'] and row['proto'] == old['proto']
+                    and (row['peer'], row['dport']) == (old['peer'], old['dport'])):
                 self.remove(token)
+
+    def held(self, sock, now):
+        expiry = self.protected.get(sock)
+        if expiry is None:
+            return False
+        if now < expiry:
+            return True
+        # Only recheck a previously protected socket as its grace expires.
+        # Checking all active aliases on every new grant is quadratic when
+        # hundreds of peers share one local UDP port.
+        if self.engine.socket_protected(sock):
+            self.protected[sock] = now + 4
+            return True
+        del self.protected[sock]
+        return False
 
     def enroll(self,row,now,attempt=0):
         token=row['id']
@@ -336,7 +375,8 @@ class Policy:
             self.protect(row)
             self.remove(token)
             return
-        if self.protected.get((row['mac'],row['ip'],row['proto'],row['sport']),0)>now:
+        sock = socket_key(row)
+        if self.held(sock, now):
             self.remove(token)
             return
         if (row['dport']<1024 or row['dport'] in (1194,1701,3478,3479,3480,3481,4500,5060,5061,5349,41641,51820)
@@ -366,12 +406,24 @@ class Policy:
             ended = isinstance(exc,OSError) and exc.errno == errno.ENOENT
             self.remove(token,CLOSE if ended else VETO)
             if not old and attempt<2 and len(self.pending)<64:
-                self.pending[token]=(now+(.006 if attempt==0 else .024),attempt+1)
+                self.pending[token]=(now+(.006 if attempt==0 else .024),attempt+1,sock)
             self.metrics['lookup_miss']+=1
             return
         self.pending.pop(token,None)
+        # The C control channel identifies a slot only by its 48-byte key.
+        # Revoke its previous generation before sending a new BIND; a delayed
+        # CLOSE from the stale token would otherwise cancel the new grant.
+        owner = self.grant_owners.get(key)
+        if owner is not None and owner != token:
+            prior = self.bound[owner][1]
+            if row['birth'] <= prior['birth']:
+                self.protect(row)
+                return
+            self.remove(owner)
+            self.metrics['replaced'] += 1
         self.queue.send(grant(row,key))
         self.bound[token]=(key,row,now)
+        self.grant_owners[key] = token
         if not old:
             self.metrics['authorized']+=1
             delta=time.time()*1000-row['birth']
@@ -386,20 +438,11 @@ class Policy:
     def consume(self,data):
         now=time.monotonic()
         if data.get('internal') is False:
-            raw=data.get('flow') or {}
-            ep=remote_endpoint(raw)
-            key=(data.get('interface'),raw.get('digest'))
-            if ep:
-                self.peers[key]=(ep,now)
-                self.peers.move_to_end(key)
-                if len(self.peers)>2048:self.peers.popitem(last=False)
-            elif key in self.peers and now-self.peers[key][1]<120:ep=self.peers[key][0]
-            if data.get('type')=='flow_purge':self.peers.pop(key,None)
-            guard=transport_guard(raw)
-            if any(domain_matches(raw.get(name),self.cfg['allow_domains']) for name in ('host_server_name','dns_host_name')):
-                guard='allowlisted'
-            if ep and guard:
-                for row in self.engine.protect_endpoint(ep,guard,now):self.protect(row)
+            veto = wan_veto(data, self.peers, self.cfg, now, limit=2048)
+            if veto:
+                endpoint, guard = veto
+                for row in self.engine.protect_endpoint(endpoint, guard, now):
+                    self.protect(row)
             return
         msg=project(data,self.cfg['interface'])
         if not msg:return
@@ -471,21 +514,37 @@ class Policy:
 
     def update(self,now,renew):
         if renew:
-            self.protected={k:v for k,v in self.protected.items() if now<v}
+            for sock in tuple(self.protected):
+                self.held(sock, now)
         if not self.pending and not (renew and self.bound):return
-        sockets=None if self.pending else {(r['ip'],r['proto'],r['sport']) for _,r,_ in self.bound.values()}
-        current={r['id']:r for r in self.engine.fast_metadata(now,sockets)}
-        protected={(r['mac'],r['ip'],r['proto'],r['sport']) for r in current.values() if r['guards']}
-        for token in list(self.bound):
-            r=current.get(token)
-            if r is None or r['closed']:self.remove(token,CLOSE)
-            elif (r['mac'],r['ip'],r['proto'],r['sport']) in protected:self.remove(token)
-            elif renew and now-self.bound[token][2]>=1.8:self.enroll(r,now)
-        for token,(at,count) in list(self.pending.items()):
-            if now<at:continue
-            self.pending.pop(token,None)
-            r=current.get(token)
-            if r and (r['mac'],r['ip'],r['proto'],r['sport']) not in protected:self.enroll(r,now,count)
+        # A 6/24 ms retry needs only its own socket and aliases. The 1 s
+        # renewal cycle independently revalidates every active grant.
+        due = {token:(count,sock) for token,(at,count,sock) in self.pending.items() if now >= at}
+        sockets = {sock for _,sock in due.values()}
+        if renew:
+            sockets.update(socket_key(row) for _,row,_ in self.bound.values())
+        if not sockets:
+            return
+        current = {r['id']:r for r in self.engine.fast_metadata(now,sockets)}
+        protected = {socket_key(r) for r in current.values() if r['guards']}
+        if renew:
+            for token in list(self.bound):
+                if token not in self.bound:
+                    continue
+                r = current.get(token)
+                if r is None or r['closed']:
+                    self.remove(token,CLOSE)
+                elif socket_key(r) in protected:
+                    self.remove(token)
+                elif now-self.bound[token][2]>=1.8:
+                    self.enroll(r,now)
+        for token, (count,sock) in due.items():
+            if self.pending.pop(token,None) is None:
+                continue
+            r = current.get(token)
+            if r and socket_key(r)==sock and sock not in protected:
+                self.enroll(r,now,count)
+
 
 def healthy(snapshot=None):
     if snapshot is None:
@@ -533,6 +592,9 @@ def serve():
             net.connect(SOCKET)
             net.setblocking(False)
             queue=Queue()
+            version = getattr(queue.native, 'betterdpi_inline_patch', None)
+            if version:
+                journal.patch = version()
             queue.open(lan,wan)
             policy=Policy(cfg,queue)
             hook.attach(lan,wan,cfg['allow_devices'])
@@ -568,7 +630,7 @@ def serve():
                     qc=counters()
                     if qc is None:raise RuntimeError('queue_absent')
                     journal.capture(queue.reports())
-                    state=dict(revision=14,patch=2,session=session,started=begin,active=True,mode='auto',
+                    state=dict(revision=14,patch=journal.patch,session=session,started=begin,active=True,mode='auto',
                                audit=dict(written=journal.written,errors=journal.errors),
                                queue=NUMBER,wan_count=len(wan),stats=queue.stats,timestamp=time.time(),
                                depth=qc,policy=dict(policy.metrics),bound=len(policy.bound))
@@ -579,11 +641,11 @@ def serve():
                     if renew:
                         last_renew=now
                         policy.recover(now)
-                    if renew or min((at for at,_ in policy.pending.values()),default=now+1)<=now:
+                    if renew or min((at for at,_,_ in policy.pending.values()),default=now+1)<=now:
                         policy.update(now,renew)
                 delay=.10
                 if policy.pending:
-                    delay=max(.001,min(.10,min(at for at,_ in policy.pending.values())-time.monotonic()))
+                    delay=max(.001,min(.10,min(at for at,_,_ in policy.pending.values())-time.monotonic()))
                 if not select.select([net],[],[],delay)[0]:continue
                 block=net.recv(65536)
                 if not block:raise RuntimeError('socket_closed')
@@ -611,8 +673,8 @@ def serve():
                 except Exception:fail='hook_cleanup'
             if queue:queue.close()
             if net:net.close()
-            value=dict(revision=14,patch=2,active=False,error=fail,timestamp=time.time(),session=session)
-            if queue:value['stats']=queue.stats
+            value=dict(revision=14,active=False,error=fail,timestamp=time.time(),session=session)
+            if queue:value.update(patch=journal.patch,stats=queue.stats)
             write_snapshot(str(ROOT/'inline.json'),json.dumps(value,separators=(',',':')).encode())
         if not stop.is_set():
             stop.wait(3)

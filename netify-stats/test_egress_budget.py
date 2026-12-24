@@ -23,6 +23,119 @@ class PacketTests(unittest.TestCase):
         self.addCleanup(d.cleanup)
         return PacketWire(self.lib,flows or parallel(),d.name,delay,**config)
 
+    def armed_cohort(self):
+        lib = self.lib
+        group = c.create_string_buffer(lib.cohort_size())
+        def bind(key,net,at):
+            m = c.create_string_buffer(lib.member_size())
+            self.assertTrue(lib.bind_member(group,m,1,key,net,0x10010000+key,at))
+            return lambda t,size=1024,direction=1: lib.decide(group,m,1,key,t,size,direction,REQUIRED)
+        original = [bind(i,i,100) for i in range(1,5)]
+        for t in range(16):
+            for send in original:
+                self.assertFalse(send(110+t*12,16384))
+        for send in original:
+            self.assertTrue(send(400))
+        return group, original, bind
+
+    def established_socket(self):
+        group, _, bind = self.armed_cohort()
+        for i in range(12):
+            at = 1000+i*50
+            send = bind(10+i,10+i,at)
+            for j in range(8):
+                self.assertFalse(send(at+j))
+            self.assertTrue(send(at+8))
+        return group, bind
+
+    def test_old_holds_and_reused_networks_cannot_inherit_socket_probation(self):
+        _, bind = self.established_socket()
+        # Original socket has three good rounds. A hold starts five seconds
+        # before proof expiry and would normally outlive it.
+        old = bind(40,40,56000)
+        for i in range(4):
+            self.assertFalse(old(56000+i,16384))
+        self.assertTrue(old(56004))
+        self.assertFalse(old(63000))
+        reused = bind(41,40,63100)
+        for i in range(8):
+            self.assertFalse(reused(63100+i,16384))
+        fresh = bind(42,42,63200)
+        for i in range(4):
+            self.assertFalse(fresh(63200+i,16384))
+        self.assertTrue(fresh(63212))
+
+    def test_fresh_handoff_during_probation_requires_its_own_growth(self):
+        lib = self.lib
+        lib.refresh_handoff.argtypes = [c.c_void_p,c.c_uint64,c.c_uint64]
+        lib.refresh_handoff.restype = None
+        g, bind = self.established_socket()
+        send = bind(42,42,63000)
+        for i in range(32):
+            self.assertFalse(send(63000+i))  # below local 64 KiB
+        lib.refresh_handoff(g,63033,67033)
+        for i in range(16):
+            self.assertFalse(send(63034+i))
+        self.assertTrue(send(63051))  # fresh 16 KiB under external authority
+        lib.refresh_handoff(g,63054,0)
+        self.assertFalse(send(63055))
+
+    def test_old_hit_retries_cannot_form_a_new_quorum_after_expiry(self):
+        _, original, bind = self.armed_cohort()
+        for t in range(18):
+            for send in original:
+                self.assertFalse(send(62000+t*12,16384))
+        fresh = [bind(i,i,63000) for i in range(5,9)]
+        for t in range(16):
+            for send in fresh:
+                self.assertFalse(send(63000+t*12,16384))
+        self.assertTrue(fresh[0](63200))
+
+    def test_late_partial_prefix_cannot_complete_a_receipt_after_a_pause(self):
+        lib = self.lib
+        ptr, tick = c.c_void_p, c.c_uint64
+        lib.observe_prefix.argtypes = [ptr, tick, c.c_uint32]
+        lib.observe_prefix.restype = None
+        lib.accepted_prefix.argtypes = [ptr, ptr, tick, ptr]
+        lib.accepted_prefix.restype = tick
+        for gap, expected in ((100,True),(1550,False)):
+            g, _, bind = self.armed_cohort()
+            for i in range(4):
+                at = 46000+i*2000
+                m = c.create_string_buffer(lib.member_size())
+                p = (tick*8)()
+                for j in range(4):
+                    lib.observe_prefix(p,at+j,1536)
+                self.assertTrue(lib.bind_member(g,m,1,i+10,i+10,0x10010010+i,at+4))
+                self.assertEqual(lib.accepted_prefix(g,m,at+4,p),6144)
+                self.assertFalse(lib.decide(g,m,1,i+10,at+gap,2048,1,REQUIRED))
+                self.assertTrue(lib.decide(g,m,1,i+10,at+gap+1,1024,1,REQUIRED))
+            send = bind(30,30,70000)
+            self.assertEqual(any(send(70000+i) for i in range(15)),expected)
+
+    def test_reverse_check_cannot_credit_an_expired_prefix_to_a_new_generation(self):
+        lib = self.lib
+        ptr, tick = c.c_void_p, c.c_uint64
+        lib.observe_prefix.argtypes = [ptr, tick, c.c_uint32]
+        lib.observe_prefix.restype = None
+        lib.accepted_prefix.argtypes = [ptr, ptr, tick, ptr]
+        lib.accepted_prefix.restype = tick
+        lib.group_forwarded.argtypes = [ptr]
+        lib.group_forwarded.restype = tick
+        g, _, _ = self.armed_cohort()
+        for key, (start, credit) in enumerate(((60281,0),(60321,8192)),10):
+            m = c.create_string_buffer(lib.member_size())
+            p = (tick*8)()
+            for i in range(4):
+                lib.observe_prefix(p,start+i,2048)
+            now = start+20
+            self.assertTrue(lib.bind_member(g,m,1,key,key,0x10010010+key,now))
+            # The queue applies existing reverse evidence before a late bind.
+            self.assertFalse(lib.decide(g,m,1,key,now,64,2,REQUIRED))
+            before = lib.group_forwarded(g)
+            self.assertEqual(lib.accepted_prefix(g,m,now,p),credit)
+            self.assertEqual(lib.group_forwarded(g),before+8192)
+
     def test_delayed_identity_counts_spent_bytes_once_and_ages_proof(self):
         lib = self.lib
         ptr, tick = c.c_void_p, c.c_uint64
@@ -47,6 +160,62 @@ class PacketTests(unittest.TestCase):
             self.assertEqual(lib.accepted_prefix(group, member, now, pending), recent*1200)
             self.assertEqual(lib.accepted_prefix(group, member, now, pending), 0)
             self.assertEqual(lib.group_forwarded(group), before+len(events)*1200)
+
+    def test_late_binding_votes_only_with_fresh_forwarded_bytes_on_new_networks(self):
+        # Four independent uploads establish the group. New members may have
+        # spent their margin before verification, so their first *bound*
+        # uplink packet is itself a drop and must not supply a single byte.
+        lib = self.lib
+        ptr, tick = c.c_void_p, c.c_uint64
+        lib.observe_prefix.argtypes = [ptr, tick, c.c_uint32]
+        lib.observe_prefix.restype = None
+        lib.accepted_prefix.argtypes = [ptr, ptr, tick, ptr]
+        lib.accepted_prefix.restype = tick
+        lib.group_forwarded.argtypes = [ptr]
+        lib.group_forwarded.restype = tick
+        lib.last_pass_reason.argtypes = [ptr]
+
+        def exercise(peers, *, age=20, pause=70000, reverse=False):
+            g = c.create_string_buffer(lib.cohort_size())
+            members = [c.create_string_buffer(lib.member_size()) for _ in range(4)]
+            for i,m in enumerate(members):
+                self.assertTrue(lib.bind_member(g,m,1,i+1,i+1,0x10010001+i,100))
+            for t in range(17):
+                for i,m in enumerate(members):
+                    lib.decide(g,m,1,i+1,110+t*12,16384,1,REQUIRED)
+            self.assertTrue(lib.decide(g,members[0],1,1,400,1200,1,REQUIRED))
+            for i,net in enumerate(peers):
+                m = c.create_string_buffer(lib.member_size())
+                p = (tick*8)()
+                t = 50000+i*max(50,age+32)
+                for j in range(4):
+                    lib.observe_prefix(p,t+j,3072)
+                self.assertTrue(lib.bind_member(g,m,1,10+i,net,0x20010001+i,t+4))
+                before = lib.group_forwarded(g)
+                self.assertEqual(lib.accepted_prefix(g,m,t+4,p),12288)
+                self.assertTrue(lib.decide(g,m,1,10+i,t+age,1200,1,REQUIRED))
+                self.assertEqual(lib.group_forwarded(g),before+12288)
+                if reverse is True or reverse == 'last' and i == len(peers) - 1:
+                    self.assertFalse(lib.decide(g,m,1,10+i,t+age+1,32768,2,REQUIRED))
+                    for j in range(20):
+                        self.assertFalse(lib.decide(g,m,1,10+i,t+age+2+j,32768,1,REQUIRED))
+            m = c.create_string_buffer(lib.member_size())
+            self.assertTrue(lib.bind_member(g,m,1,34,99,0x30010001,pause))
+            stopped = any(lib.decide(g,m,1,34,pause+j,1200,1,REQUIRED) for j in range(24))
+            if not stopped:
+                self.assertEqual(lib.last_pass_reason(m),1)  # the previous proof expired
+            return stopped
+
+        self.assertTrue(exercise([5,6,7,8]))
+        self.assertFalse(exercise([5,6,7]))
+        self.assertFalse(exercise([5,6,7,5]))
+        self.assertFalse(exercise([1,2,3,4]))
+        self.assertFalse(exercise([5,6,7,8],reverse=True))
+        self.assertFalse(exercise([5,6,7,8],reverse='last'))
+        # A burst that has gone cold by the first checked packet cannot
+        # refresh. A later reversal must not turn it into a witness either.
+        self.assertFalse(exercise([5,6,7,8],age=1550,reverse=True))
+        self.assertFalse(exercise([5,6,7,8],pause=110200))
 
     def test_parallel_and_rotating_both_ports(self):
         for flows in (parallel(),parallel(16,250),rotation(),rotation(interval=250,length=300)):
@@ -144,7 +313,9 @@ class PacketTests(unittest.TestCase):
     def test_requalification_after_idle_requires_repeated_same_socket_evidence(self):
         original=[Transfer(0,2000,MIB,KIB,local=43000) for _ in range(4)]
         renew=[Transfer(2500,1000,512*KIB,1000,local=43000) for _ in range(12)]
-        for port, extension, expected in ((43000,renew,True),(43333,renew,False),(43000,[],False)):
+        other=[replace(flow,local=44000) for flow in renew]
+        for port, extension, expected in ((43000,renew,True),(43333,renew,False),(43000,[],False),
+                                          (43000,other,False),(43000,renew[:-1]+other[-1:],False)):
             flows=original+extension+[Transfer(74000,1000,MIB,2000,local=port)]
             w=self.wire(flows)
             w.run()
@@ -222,6 +393,55 @@ class PacketTests(unittest.TestCase):
         lib.handoff_deadline(g,0)
         self.assertFalse(lib.decide(g,m,1,2,4201,1024,1,REQUIRED))
         self.assertEqual(self.lib.decide(None,None,0,0,0,1200,1,REQUIRED),0)
+
+    def test_withdrawn_handoff_cannot_revive_a_hold_during_silence(self):
+        lib = self.lib
+        lib.handoff_deadline.argtypes = [c.c_void_p,c.c_uint64]
+        lib.handoff_deadline.restype = None
+        g = c.create_string_buffer(lib.cohort_size())
+        m = c.create_string_buffer(lib.member_size())
+        self.assertTrue(lib.bind_member(g,m,1,2,3,0x12345678,100))
+        lib.handoff_deadline(g,4100)
+        for i in range(16):
+            self.assertFalse(lib.decide(g,m,1,2,100+i,1024,1,REQUIRED))
+        self.assertTrue(lib.decide(g,m,1,2,117,1024,1,REQUIRED))
+        lib.handoff_deadline(g,0)
+        # No packet was inspected while the proof was absent.
+        lib.handoff_deadline(g,5000)
+        for i in range(16):
+            self.assertFalse(lib.decide(g,m,1,2,800+i,1024,1,REQUIRED))
+        self.assertTrue(lib.decide(g,m,1,2,817,1024,1,REQUIRED))
+
+    def test_handoff_heartbeat_preserves_continuous_holds_only(self):
+        lib = self.lib
+        lib.refresh_handoff.argtypes = [c.c_void_p,c.c_uint64,c.c_uint64]
+        lib.refresh_handoff.restype = None
+        for at in (4099,4100,4200):
+            g = c.create_string_buffer(lib.cohort_size())
+            m = c.create_string_buffer(lib.member_size())
+            self.assertTrue(lib.bind_member(g,m,1,2,3,0x12345678,100))
+            lib.refresh_handoff(g,100,4100)
+            for i in range(16):
+                self.assertFalse(lib.decide(g,m,1,2,100+i,1024,1,REQUIRED))
+            self.assertTrue(lib.decide(g,m,1,2,117,1024,1,REQUIRED))
+            lib.refresh_handoff(g,at,at+4000)
+            self.assertEqual(lib.decide(g,m,1,2,at+1,1024,1,REQUIRED),at<4100)
+
+    def test_partial_handoff_growth_cannot_bridge_a_grant_gap(self):
+        lib = self.lib
+        lib.refresh_handoff.argtypes = [c.c_void_p,c.c_uint64,c.c_uint64]
+        lib.refresh_handoff.restype = None
+        g = c.create_string_buffer(lib.cohort_size())
+        m = c.create_string_buffer(lib.member_size())
+        self.assertTrue(lib.bind_member(g,m,1,2,3,0x12345678,100))
+        lib.refresh_handoff(g,100,200)
+        for i in range(14):
+            self.assertFalse(lib.decide(g,m,1,2,100+i,1024,1,REQUIRED))
+        lib.refresh_handoff(g,205,4205)
+        for i in range(16):
+            self.assertFalse(lib.decide(g,m,1,2,206+i,1024,1,REQUIRED))
+        self.assertTrue(lib.decide(g,m,1,2,223,1024,1,REQUIRED))
+
 
 
 if __name__ == '__main__':

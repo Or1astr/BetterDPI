@@ -104,20 +104,25 @@ class MinuteSeries:
 
     def _flush_issues(self, current):
         existing = set(self.db.execute('SELECT bucket,mac,ip FROM minute_issues WHERE state=2'))
-        for k in existing - self.scoped_waits.keys():
-            self.db.execute('DELETE FROM minute_issues WHERE bucket=? AND mac=? AND ip=? AND state=2', k)
-        for k in (self.scoped_waits.keys() - existing) | self.scoped_finished:
+        # Final failures are sticky. Charge capacity only for a new key,
+        # never again for another failed flow on the same device and minute.
+        for k in existing - self.scoped_waits.keys() - self.scoped_finished:
+            self.scoped_rows -= self.db.execute(
+                'DELETE FROM minute_issues WHERE bucket=? AND mac=? AND ip=? AND state=2', k).rowcount
+        for k in existing & self.scoped_finished:
+            self.db.execute('UPDATE minute_issues SET state=1 WHERE bucket=? AND mac=? AND ip=?', k)
+        for k in (self.scoped_waits.keys() | self.scoped_finished) - existing:
             if not self.cutoff <= k[0] <= current:
                 continue
-            if self.scoped_rows >= MAX_ISSUES and k not in existing:
+            if self.scoped_rows >= MAX_ISSUES:
+                if self.db.execute('SELECT 1 FROM minute_issues WHERE bucket=? AND mac=? AND ip=?', k).fetchone():
+                    continue
                 self.db.execute('''INSERT INTO minute_coverage VALUES (?,0,1)
                     ON CONFLICT(bucket) DO UPDATE SET fault=fault|1''', (k[0],))
                 self.counters['issue_limit'] += 1
                 continue
-            self.db.execute('''INSERT INTO minute_issues VALUES (?,?,?,?)
-                ON CONFLICT(bucket,mac,ip) DO UPDATE SET state=MIN(state,excluded.state)''',
-                (*k, 1 if k in self.scoped_finished else 2))
-            self.scoped_rows += 1
+            self.scoped_rows += self.db.execute('INSERT OR IGNORE INTO minute_issues VALUES (?,?,?,?)',
+                (*k, 1 if k in self.scoped_finished else 2)).rowcount
         self.scoped_finished.clear()
 
     def track_metadata(self, timestamp, change):
@@ -333,31 +338,57 @@ def query_series(db, start, end, device=''):
         'SELECT bucket,mask,fault FROM minute_coverage WHERE bucket>=? AND bucket<=?', (start, last))}
     scoped = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='minute_issues'").fetchone():
-        sql = 'SELECT bucket, MIN(state) FROM minute_issues WHERE bucket BETWEEN ? AND ?'
+        sql = ('SELECT bucket,COUNT(DISTINCT CASE WHEN state=1 THEN mac END),MAX(state=2) '
+               'FROM minute_issues WHERE bucket BETWEEN ? AND ?')
         params = [start, last]
         if device:
             sql += ' AND (mac=? OR ip=?)'
             params.extend((device, device))
-        scoped = dict(db.execute(sql+' GROUP BY bucket', params))
+        scoped = {b: (n, pending) for b, n, pending in db.execute(sql+' GROUP BY bucket', params)}
     for bucket in range(start, last + 1, 60):
         mask, fault = coverage.get(bucket, (0, 0))
         expected_seconds = min(60, max(0, end - bucket))
         expected = (1 << expected_seconds) - 1
         has_bytes = bucket in totals
-        issue = ('capture' if fault & FINAL_FAULT or not mask or mask & expected != expected else
-                 'device' if scoped.get(bucket) == 1 else
-                 'waiting' if fault & WAITING_METADATA or scoped.get(bucket) == 2 else
-                 'unattributed' if fault & UNATTRIBUTED else '')
+        affected, pending = scoped.get(bucket, (0, False))
+        # A device attribution failure does not imply any lost heartbeat
+        # seconds. Report simultaneous causes, never mask a capture gap.
+        observed = mask & expected
+        seconds = observed.bit_count()
+        # Allow a single normal flush delay at the live edge only. A gap
+        # inside the minute or a completed bucket never receives this grace.
+        live = (bucket == last and expected_seconds - seconds <= 4
+                and observed == (1 << seconds) - 1 and not fault & FINAL_FAULT)
+        issues = []
+        if not live and (fault & FINAL_FAULT or not mask or observed != expected):
+            issues.append('capture')
+        if affected:
+            issues.append('device')
+        if pending or fault & WAITING_METADATA:
+            issues.append('waiting')
+        if fault & UNATTRIBUTED:
+            issues.append('unattributed')
         if not has_bytes and (not mask or fault or bucket in scoped):
             state, upload, download = 'missing', None, None
         else:
-            if issue == 'unattributed':
+            upload, download = totals.get(bucket, (0, 0))
+            if 'capture' in issues:
+                state = 'partial'
+            elif affected:
+                state = 'attribution'
+            elif 'waiting' in issues:
+                state = 'waiting'
+            elif 'unattributed' in issues:
                 state = 'unattributed'
             else:
-                state = 'complete' if expected and not issue else 'partial'
-            upload, download = totals.get(bucket, (0, 0))
-        result['timeline'].append({'bucket': bucket, 'upload': upload, 'download': download,
-                                   'coverage': state, 'covered': state != 'missing'})
-        if issue:
-            result['timeline'][-1]['issue'] = issue
+                state = 'live' if live and observed != expected else 'complete'
+        point = {'bucket': bucket, 'upload': upload, 'download': download,
+                 'coverage': state, 'covered': state != 'missing', 'observed_seconds': seconds}
+        if issues:
+            point.update(issue=issues[0], issues=issues)
+        if affected:
+            point['affected_devices'] = affected
+        if live:
+            point['recording'] = True
+        result['timeline'].append(point)
     return result

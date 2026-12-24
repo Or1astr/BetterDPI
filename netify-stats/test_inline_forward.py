@@ -14,7 +14,7 @@ import anti_pcdn_rpc as rpc
 from anti_pcdn import conntrack, firewall
 from anti_pcdn.config import DEFAULTS
 from anti_pcdn.fast import FastObserver
-from inline_forward import (BIND, VETO, KEY, CLOSE, SUPPORT, RECEIPT, GroupJournal,
+from inline_forward import (BIND, VETO, KEY, CLOSE, SUPPORT, RECEIPT, RECEIPT_V3, RECEIPT_V3_KEYS, GroupJournal,
                             Policy, rule_text, flow_key)
 
 
@@ -104,6 +104,18 @@ class Authorization(unittest.TestCase):
                                  flow=dict(self.raw, other_ip='11.0.0.4', detected_protocol_name='STUN')))
         self.assertFalse(self.policy.bound)
 
+    def test_wan_partial_label_requires_same_generation_and_endpoint(self):
+        self.flow()
+        def report(kind, **raw):
+            self.policy.consume(dict(type=kind, internal=False, interface='wan', flow=raw))
+        report('flow', **dict(self.raw,digest='peer'))
+        report('flow_stats', digest='peer', first_seen_at=self.birth-1, detected_protocol_name='RTP')
+        report('flow_stats', digest='peer', other_port=20002, detected_protocol_name='RTP')
+        self.assertTrue(self.policy.bound)
+        report('flow_stats', digest='peer', ip_protocol=17, detected_protocol_name='RTP')
+        self.assertFalse(self.policy.bound)
+        self.assertEqual(self.q.send.call_args.args[0][0], VETO)
+
     def test_protected_and_allowlist(self):
         for i, label in enumerate(('OpenVPN', 'WireGuard', 'Socks5', 'RTP', 'WebRTC', 'STUN', 'Zoom')):
             self.flow(digest=str(i), local_port=50000+i, detected_protocol_name=label)
@@ -190,6 +202,55 @@ class Authorization(unittest.TestCase):
                     self.assertEqual(len(policy.queue.send.call_args.args[0]),69)
                     self.assertFalse(next(iter(policy.engine.flows.values())).samples)
 
+    def test_first_bind_never_rechecks_every_member_on_an_unprotected_socket(self):
+        with patch.object(self.policy.engine,'socket_protected',side_effect=AssertionError('redundant scan')):
+            for i in range(32):
+                self.flow(digest='peer%d'%i,other_ip='11.0.0.%d'%(i+1))
+        self.assertEqual(len(self.policy.bound),32)
+        self.assertEqual(len(self.policy.grant_owners),32)
+        self.policy.clear()
+        self.assertFalse(self.policy.grant_owners)
+
+    def test_retry_inspects_only_due_sockets_and_preserves_unrelated_grants(self):
+        self.flow()
+        first = next(iter(self.policy.bound))
+        self.lookup.side_effect = FileNotFoundError(errno.ENOENT, 'not ready')
+        self.flow(digest='new',local_port=41100)
+        self.assertTrue(self.policy.pending)
+        self.lookup.side_effect = self.confirm
+        with patch.object(self.policy.engine,'fast_metadata',wraps=self.policy.engine.fast_metadata) as observed:
+            self.policy.update(time.monotonic()+.1, False)
+        self.assertEqual(observed.call_args.args[1], {('192.168.1.2',17,41100)})
+        self.assertIn(first,self.policy.bound)
+        self.assertEqual(len(self.policy.bound),2)
+
+    def test_late_protection_across_link_aliases_also_vetoes_pending_retry(self):
+        self.flow()
+        self.lookup.side_effect = FileNotFoundError(errno.ENOENT, 'not ready')
+        self.flow(digest='queued',other_ip='11.1.0.1')
+        self.assertTrue(self.policy.pending)
+        self.flow(digest='media',local_mac='02:00:00:00:00:42',other_ip='11.1.0.2',
+                  detected_protocol_name='WebRTC')
+        self.assertFalse(self.policy.bound)
+        self.assertFalse(self.policy.pending)
+        self.lookup.side_effect = self.confirm
+        self.policy.update(time.monotonic()+5, True)  # The four-second grace elapsed while media stayed active.
+        self.flow(digest='other',other_ip='11.2.0.3')
+        self.assertFalse(self.policy.bound)
+        self.flow(digest='independent',local_port=42000,other_ip='11.2.0.4')
+        self.assertEqual(len(self.policy.bound),1)
+
+    def test_reincarnated_flow_reusing_kernel_key_cannot_be_closed_by_old_token(self):
+        self.flow()
+        old_key, old, _ = next(iter(self.policy.bound.values()))
+        self.flow(first_seen_at=self.birth+1)
+        self.assertEqual([call.args[0][0] for call in self.q.send.call_args_list],[BIND,VETO,BIND])
+        self.assertNotIn(old['id'],self.policy.bound)
+        self.assertEqual(len(self.policy.bound),1)
+        self.assertEqual(next(iter(self.policy.bound.values()))[0],old_key)
+        self.policy.update(time.monotonic()+1,True)
+        self.assertEqual(self.q.send.call_args.args[0][0],BIND)
+
     def test_no_binding_on_missing_or_reverse_ct(self):
         self.lookup.side_effect = OSError()
         self.flow()
@@ -215,7 +276,30 @@ class Diagnostics(unittest.TestCase):
             self.assertEqual([r['after'] for r in records],[8192,12288])
             self.assertEqual(records[-1]['group'],'01'*12)
             self.assertEqual(records[-1]['generation'],3)
+            self.assertEqual(records[-1]['patch'],2)
             self.assertFalse('mac' in records[-1] or 'ip' in records[-1])
+
+    def test_native_receipts_preserve_minute_boundaries_and_reasons(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'receipt'
+            journal=GroupJournal('test',path)
+            self.assertEqual(RECEIPT_V3.size*32,8192)
+            fields=dict(generation=9,first_ms=3000,last_ms=80000,before=8192,after=900,
+                        late=200,uncertain=48,denied=1248,packets=1,flows=1,start_ms=100,
+                        after60=300,late60=200,uncertain60=48,pass_small=100,
+                        pass_expired=600,pass_ratio=200,first_proof=2,last_proof=3,pre_late=64)
+            raw=RECEIPT_V3.pack(*(fields.get(name,0) for name in RECEIPT_V3_KEYS),bytes(12))
+            journal.capture(raw + bytes(31*RECEIPT_V3.size))
+            receipt=json.loads(path.read_text())
+            self.assertEqual(receipt['patch'],3)
+            journal.patch=4
+            journal.saved.clear()
+            journal.capture(raw + bytes(31*RECEIPT_V3.size))
+            self.assertEqual(json.loads(path.read_text().splitlines()[-1])['patch'],4)
+            for key,value in fields.items():
+                self.assertEqual(receipt[key],value)
+            self.assertEqual(sum(v for k,v in receipt.items() if k.startswith('pass_')),receipt['after'])
+            self.assertLess(receipt['after60'],receipt['after'])
 
     def test_expired_service_not_shown_as_active(self):
         settings = dict(DEFAULTS, enabled=True, mode='auto')
