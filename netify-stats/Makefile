@@ -29,6 +29,8 @@ endef
 $(eval $(call Download,betterdpi-blake))
 
 define Package/luci-app-netify-stats
+  # Only the package manager label changes on the second packaging pass.
+  $(if $(and $(filter aarch64_generic,$(ARCH_PACKAGES)),$(filter 1,$(BETTERDPI_COMPAT))),PKGARCH:=aarch64_cortex-a53)
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications

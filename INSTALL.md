@@ -1,20 +1,17 @@
 # 安装与升级 BetterDPI 0.6.0
 
-## 选择匹配的安装包
+运行 `uname -m`。`x86_64` 选 X86_64，`aarch64` 选 ARM64。只需下载一个对应文件和同一版本的 [SHA256SUMS](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/SHA256SUMS)。
 
-运行 `grep -E '^DISTRIB_(RELEASE|ARCH)=' /etc/openwrt_release`。以固件报告的包架构为准。即使 CPU 属于 Cortex-A53，运行通用 ARM64 固件时也要选 `aarch64_generic`。
-
-| DISTRIB_ARCH | OpenWrt 24.10 | OpenWrt 25.12 |
+| OpenWrt | X86_64 | ARM64 |
 | --- | --- | --- |
-| `x86_64` | `BetterDPI-openwrt-24.10-x86_64.ipk` | `BetterDPI-openwrt-25.12-x86_64.apk` |
-| `aarch64_generic` | `BetterDPI-openwrt-24.10-aarch64_generic.ipk` | `BetterDPI-openwrt-25.12-aarch64_generic.apk` |
-| `aarch64_cortex-a53` | `BetterDPI-openwrt-24.10-aarch64_cortex-a53.ipk` | `BetterDPI-openwrt-25.12-aarch64_cortex-a53.apk` |
+| 24.10 | [IPK](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-24.10-x86_64.ipk) | [ARM64 安装包](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-24.10-ARM64.tar.gz) |
+| 25.12 | [APK](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-25.12-x86_64.apk) | [ARM64 安装包](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-25.12-ARM64.tar.gz) |
 
-从本地构建目录或对应的 [GitHub Release](https://github.com/Or1astr/BetterDPI/releases) 取一个匹配的软件包和同一批生成的 `SHA256SUMS`。版本名和固定名各有一个附件，内容相同。0.5.x 的 `-all` 包只适用于旧版本。若目标名称不存在，请核对版本和固件，避免强制跨架构安装。
+ARM64 包自动匹配固件的包架构，目前支持 `aarch64_generic` 和 `aarch64_cortex-a53`。两者使用同一份 ARMv8-A 程序。其他固件标签会停止安装，不修改软件源或系统架构设置。旧版更新器需要的独立附件保留在发布页。
 
 ## 保留设置和数据升级
 
-从 0.5.x 到 0.6.0 首次升级需手动安装。旧版更新器只认识通用包清单。包名沿用 `luci-app-netify-stats`，直接覆盖安装，保留以下内容。
+从 0.5.x 到 0.6.x 首次升级需手动安装。旧版更新器只认识通用包清单。包名沿用 `luci-app-netify-stats`，直接覆盖安装，保留以下内容。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -25,7 +22,7 @@
 
 升级会短暂停止插件、重载 rpcd。升级期间可能出现采集缺口。**不要为了插件升级重启路由器**，重启会清空 `/tmp`。程序不会替你修改 Netify 或代理配置。安装包不再依赖 Python，已有的解释器及其他应用依赖保持原样。
 
-如果旧版曾单独安装逐包模块，先记录 `/etc/init.d/betterdpi-inline enabled` 的返回值和实际运行状态，再用旧脚本 `/etc/init.d/betterdpi-inline stop` 停止旧进程，保留原来的开机开关。保留旧包及独立组件备份以便回退。新版的同名脚本控制内置逐包线程。不要在 0.6.0 上再安装旧版的独立模块。
+如果旧版曾单独安装逐包模块，先记录 `/etc/init.d/betterdpi-inline enabled` 的返回值和实际运行状态，再用旧脚本 `/etc/init.d/betterdpi-inline stop` 停止旧进程，保留原来的开机开关。保留旧包及独立组件备份以便回退。新版的同名脚本控制内置逐包线程。不要在 0.6.x 上再安装旧版的独立模块。
 
 将所选包和校验文件放在同一个目录。以下命令在该目录执行，只选择当前固件对应的固定名附件。非官方 APK 使用单次 `--allow-untrusted`，应先核实来源及校验和。发布页提供的 SHA-256 可核对文件完整性，发布者身份仍需由可信渠道确认。
 
@@ -33,19 +30,25 @@
 (
     set -eu
     . /etc/openwrt_release
-    case "$DISTRIB_ARCH" in
-        x86_64|aarch64_generic|aarch64_cortex-a53) ;;
-        *) echo 'No matching BetterDPI architecture' >&2; exit 1 ;;
-    esac
     case "$DISTRIB_RELEASE" in
-        24.10.*) pkg="BetterDPI-openwrt-24.10-$DISTRIB_ARCH.ipk" ;;
-        25.12.*) pkg="BetterDPI-openwrt-25.12-$DISTRIB_ARCH.apk" ;;
-        *) echo 'No matching OpenWrt series' >&2; exit 1 ;;
+        24.10.*) series=24.10; ext=ipk ;;
+        25.12.*) series=25.12; ext=apk ;;
+        *) echo 'Unsupported OpenWrt version' >&2; exit 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64) pkg="BetterDPI-openwrt-$series-x86_64.$ext" ;;
+        aarch64) pkg="BetterDPI-openwrt-$series-ARM64.tar.gz" ;;
+        *) echo 'Unsupported architecture' >&2; exit 1 ;;
     esac
     test -f "$pkg"
     line=$(awk -v name="$pkg" '$2 == name { print; n++ } END { exit(n != 1) }' SHA256SUMS)
     printf '%s\n' "$line" | sha256sum -c -
     case "$pkg" in
+        *.tar.gz)
+            dir=$(mktemp -d /tmp/betterdpi-install.XXXXXX)
+            trap 'rm -rf "$dir"' EXIT
+            tar -xzf "$pkg" -C "$dir"
+            sh "$dir/install.sh" ;;
         *.ipk) opkg update && opkg install "./$pkg" ;;
         *.apk) apk update && apk add --allow-untrusted "./$pkg" ;;
     esac
@@ -79,6 +82,6 @@ ubus call betterdpi-anti-pcdn status
 
 ## 之后的升级
 
-0.6.0 的“应用更新”按 OpenWrt 系列和包架构选择 schema 2 清单中的稳定版本。手动检查、确认后再下载安装。页面轮询不会自动访问 GitHub。应用内的 APK 安装只使用已校验的本地文件，缺少新依赖时需要先从系统软件源补齐。
+0.6.x 的“应用更新”按 OpenWrt 系列和包架构选择 schema 2 清单中的稳定版本。手动检查、确认后再下载安装。页面轮询不会自动访问 GitHub。应用内的 APK 安装只使用已校验的本地文件，缺少新依赖时需要先从系统软件源补齐。
 
 命令兼容性依据：[OpenWrt opkg URL 处理](https://github.com/openwrt/opkg-lede/blob/38eccbb1fd694d4798ac1baf88f9ba83d1eac616/libopkg/opkg_download.c#L316)、[OpenWrt 25.12.5 的 apk 版本](https://github.com/openwrt/openwrt/blob/v25.12.5/package/system/apk/Makefile)、[对应 apk add 的本地文件处理](https://github.com/alpinelinux/apk-tools/blob/b5a31c0d865342ad80be10d68f1bb3d3ad9b0866/src/app_add.c)。

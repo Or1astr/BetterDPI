@@ -9,14 +9,16 @@ BetterDPI 是用于 OpenWrt 的本地流量分析 LuCI 插件，通过 Netify �
 在「状态 → BetterDPI → 流量分析 → 存储设置」点击「清空历史记录」，确认后清除这台路由器上所有设备、所有时段的流量明细与累计统计。配置和 Anti-PCDN 防护记录保持不变。
 一个 `betterdpid` 常驻进程读取 Netify 本地事件，负责流量统计和可选的 Anti-PCDN。C++17 管理连接、报表与策略，C 处理逐包转发。路由器无需安装 Python。LuCI 菜单、原有设置和 SQLite 数据路径保持不变。
 
-| OpenWrt | 安装包 | 支持的软件包架构 |
+| OpenWrt | X86_64 | ARM64 |
 | --- | --- | --- |
-| 24.10 | IPK | `x86_64`、`aarch64_generic`、`aarch64_cortex-a53` |
-| 25.12 | APK | `x86_64`、`aarch64_generic`、`aarch64_cortex-a53` |
+| 24.10 | [IPK](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-24.10-x86_64.ipk) | [ARM64 安装包](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-24.10-ARM64.tar.gz) |
+| 25.12 | [APK](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-25.12-x86_64.apk) | [ARM64 安装包](https://github.com/Or1astr/BetterDPI/releases/download/V0.6.0/BetterDPI-openwrt-25.12-ARM64.tar.gz) |
+
+按 OpenWrt 版本和处理器架构选择。ARM64 解压后执行 `sh install.sh`，脚本会识别固件并校验安装包。支持范围与安装命令见[安装指南](INSTALL.md)。
 
 从 0.5.x 首次升级需[按架构安装](INSTALL.md)。逐包功能随主包提供，沿用原有启用状态。只在自动模式、直接转发出口和连接身份均已确认时执行。VPN、代理、已识别的实时音视频和放行名单优先通行。
 
-V0.6.0 uses a single C++17 service and a C packet-processing thread. Choose a package matching the OpenWrt series and package architecture. [Installation and upgrades](INSTALL.md) · [Architecture and local tests](netify-stats/README.md#代码结构与维护边界) · [GitHub Releases](https://github.com/Or1astr/BetterDPI/releases)
+V0.6.0 uses a single C++17 service and a C packet-processing thread. Choose X86_64 or ARM64 for your OpenWrt series. On ARM64, unpack the archive and run `sh install.sh`. [Installation and upgrades](INSTALL.md) · [Architecture and local tests](netify-stats/README.md#代码结构与维护边界) · [GitHub Releases](https://github.com/Or1astr/BetterDPI/releases)
 
 ## Features
 

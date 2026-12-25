@@ -119,14 +119,18 @@ if __name__ == '__main__':
     args = parser.parse_args()
     result = check()
     if args.release:
-        from build_update_manifest import build_manifest, file_digest
+        from build_update_manifest import build_manifest, file_digest, arm_bundle, TARGETS
         root = args.release
         expected = build_manifest(root, result['version'], 'V'+result['version'])
         if json.loads((root/'update.json').read_bytes()) != expected:
             raise SystemExit('Update manifest does not match the built packages')
-        packages = [p for p in root.iterdir() if p.suffix in ('.apk','.ipk')]
+        packages = []
+        for series, variants in expected['packages'].items():
+            packages.extend(root/item['filename'] for item in variants.values())
+            packages.append(root/f'BetterDPI-openwrt-{series}-x86_64.{TARGETS[series][1]}')
+            packages.append(arm_bundle(root,series,variants))
         entries = (root/'SHA256SUMS').read_text().splitlines()
-        if len(packages) != 12 or sorted(entries) != sorted(
+        if set(root.glob('BetterDPI-*')) != set(packages) or sorted(entries) != sorted(
                 file_digest(p)[1]+'  '+p.name for p in packages+[root/'update.json']):
             raise SystemExit('Release file set or checksums do not match')
         result['verified_packages'] = len(packages)

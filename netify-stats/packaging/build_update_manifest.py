@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import io
+import tarfile
 
 
 TARGETS = {'24.10': ('24.10.8', 'ipk'), '25.12': ('25.12.5', 'apk')}
@@ -37,12 +39,57 @@ def file_digest(path):
     return size, digest.hexdigest()
 
 
+ARM_ABIS = ('aarch64_generic', 'aarch64_cortex-a53')
+
+
+def bundle_name(series):
+    return f'BetterDPI-openwrt-{series}-ARM64.tar.gz'
+
+
+def payload(root, series, variants):
+    script = Path(__file__).with_name('arm64-install.sh').read_text().replace('@SERIES@', series)
+    files = {}
+    for key, arch in zip(('GENERIC', 'COMPAT'), ARM_ABIS):
+        spec = variants[arch]
+        name = spec['filename']
+        data = (root/name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != spec['sha256']:
+            raise ValueError('Package changed during bundling')
+        script = script.replace('@'+key+'@', name).replace('@'+key+'_SHA@', spec['sha256'])
+        files[name] = data
+    files['install.sh'] = script.encode()
+    return files
+
+
+def arm_bundle(root, series, variants, *, write=False):
+    path = root/bundle_name(series)
+    files = payload(root, series, variants)
+    if write:
+        with tarfile.open(path, 'w:gz') as out:
+            for name, data in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.mode = 0o755 if name == 'install.sh' else 0o644
+                entry.size = len(data)
+                out.addfile(entry, io.BytesIO(data))
+    with tarfile.open(path, 'r:gz') as archive:
+        if archive.getnames() != list(files):
+            raise ValueError('Unexpected ARM64 bundle contents')
+        for item in archive:
+            if not item.isfile() or item.size != len(files[item.name]) or archive.extractfile(item).read() != files[item.name]:
+                raise ValueError('ARM64 bundle verification failed')
+    return path
+
+
+def unified(version):
+    return tuple(map(int,version.split('.'))) >= (0, 6, 0)
+
+
 def build_manifest(release_dir, version, tag):
     validate_version(version, tag)
     release_dir = Path(release_dir)
     # Older releases contain a single architecture-independent package.
     # A native release must never silently fall back to a stale -all file.
-    native = tuple(map(int, version.split('.'))) >= (0, 6, 0)
+    native = unified(version)
     packages = {}
     for series, (sdk, extension) in TARGETS.items():
         variants = {}
@@ -50,7 +97,7 @@ def build_manifest(release_dir, version, tag):
             filename = f'BetterDPI-{version}-openwrt-{sdk}-{arch}.{extension}'
             size, checksum = file_digest(release_dir / filename)
             alias = f'BetterDPI-openwrt-{series}-{arch}.{extension}'
-            if file_digest(release_dir / alias) != (size, checksum):
+            if (not native or arch == "x86_64") and file_digest(release_dir / alias) != (size, checksum):
                 raise ValueError('Fixed download alias differs from versioned package: ' + alias)
             variants[arch] = {'filename': filename, 'format': extension, 'sha256': checksum, 'size': size}
         packages[series] = variants if native else variants['all']
@@ -69,6 +116,9 @@ def main():
         if args.check_version:
             return
         manifest = build_manifest(args.release_dir, args.version, args.tag)
+        if unified(args.version):
+            for series, variants in manifest['packages'].items():
+                arm_bundle(args.release_dir, series, variants, write=True)
         temporary = args.release_dir / 'update.json.tmp'
         temporary.write_text(json.dumps(manifest, ensure_ascii=True, sort_keys=True, indent=2) + '\n')
         temporary.replace(args.release_dir / 'update.json')
