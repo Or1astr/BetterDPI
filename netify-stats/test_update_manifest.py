@@ -71,7 +71,7 @@ class UpdateManifestTest(unittest.TestCase):
                     self.assertEqual(sample['size'],len(content))
                     self.assertEqual(sample['sha256'],hashlib.sha256(content).hexdigest())
                     self.assertTrue(sample['filename'].endswith('-'+arch+'.'+sample['format']))
-            fixed = root / 'BetterDPI-openwrt-25.12-aarch64_cortex-a53.apk'
+            fixed = root / 'BetterDPI-openwrt-25.12-x86_64.apk'
             fixed.write_bytes(b'wrong')
             with self.assertRaisesRegex(ValueError,'alias'):
                 builder.build_manifest(root,version,tag)

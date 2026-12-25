@@ -134,7 +134,7 @@ node test_anti_pcdn_ui.cjs
 python3 packaging/check_preparation.py
 ```
 
-检查工具不生成包。给 `packaging/check_preparation.py` 加上 `--release 产物目录` 可核对 12 个架构附件、更新清单和校验和。迟到代理映射回归可单独运行 `python3 reproduce_late_original.py`，成功时退出 0。
+检查工具不生成包。给 `packaging/check_preparation.py` 加上 `--release 产物目录` 可核对 4 个下载入口和 6 个更新器原生包、更新清单和校验和。迟到代理映射回归可单独运行 `python3 reproduce_late_original.py`，成功时退出 0。
 
 模拟接口与进程状态的单元测试不读取开发机的真实 Linux 状态。两项验证 `/proc` 与真实 fork/exec 交接的升级器测试只在 Linux 执行；macOS 会明确跳过，发布验证仍须在 Linux 完整运行。
 

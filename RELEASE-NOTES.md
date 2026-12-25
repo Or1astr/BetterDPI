@@ -1,9 +1,20 @@
 # BetterDPI V0.6.0
 
+| OpenWrt | X86_64 | ARM64 |
+| --- | --- | --- |
+| 24.10 | [IPK](@DOWNLOAD@/BetterDPI-openwrt-24.10-x86_64.ipk) | [ARM64 安装包](@DOWNLOAD@/BetterDPI-openwrt-24.10-ARM64.tar.gz) |
+| 25.12 | [APK](@DOWNLOAD@/BetterDPI-openwrt-25.12-x86_64.apk) | [ARM64 安装包](@DOWNLOAD@/BetterDPI-openwrt-25.12-ARM64.tar.gz) |
+
+运行 `uname -m` 确认架构。`x86_64` 选 X86_64，`aarch64` 选 ARM64。ARM64 下载后解压，在解压目录运行 `sh install.sh`。本次为同版本重新打包。已安装 0.6.0 的设备无需升级，更新器不会提示同版本更新。
+
+每个 OpenWrt 系列只编译一份 ARM64 核心。安装脚本自动选择与固件匹配的原生包，保留系统架构校验。附件中的带版本号文件供更新器使用。
+
+[安装与升级](https://github.com/Or1astr/BetterDPI/blob/V0.6.0/INSTALL.md) · [SHA256SUMS](@DOWNLOAD@/SHA256SUMS)
+
 ### 运行与升级
 
 - 用 C++17 和 C 将采集、统计、Anti-PCDN 与可选的逐包处理合并到一个常驻进程，Netify 本地流只读取一次。路由器无需 Python。
-- 提供 OpenWrt 24.10 的 IPK 和 25.12 的 APK，覆盖 x86_64、通用 ARM64 和 Cortex-A53 包架构。逐包功能随对应主包提供。
+- 提供 OpenWrt 24.10 的 IPK 和 25.12 的 APK，提供 X86_64 和 ARM64 两种下载选择。逐包功能随对应主包提供。
 - 从 0.5.x 首次升级需手动选择匹配架构的包。保留现有开关、配置文件与 SQLite v5 统计库。兼容桥接口重复地址和无地址隧道的旧历史校验，旧租约不随历史恢复。
 
 ### 流量分析
