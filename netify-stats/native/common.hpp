@@ -8,7 +8,7 @@
 
 namespace bdpi {
 using Json = nlohmann::json;
-inline constexpr char VERSION[] = "0.6.0";
+inline constexpr char VERSION[] = "0.6.2";
 struct Paths {
     std::string root;
     std::string operator()(const std::string& absolute) const {

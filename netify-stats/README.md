@@ -1,6 +1,6 @@
 # Netify Stats for OpenWrt
 
-BetterDPI 0.6.0 提供本地流量分析与可选的 Anti-PCDN。项目源码采用 [GPL-3.0-only](LICENSE)，允许商用，但再分发须遵守 GPL 条款。社区分类规则保留各自许可证和来源信息。v2fly/domain-list-community 与 NextDNS/services 均为 MIT，详见 [规则来源与重建](rules/README.md)。
+BetterDPI 0.6.2 提供本地流量分析与可选的 Anti-PCDN。项目源码采用 [GPL-3.0-only](LICENSE)，允许商用，但再分发须遵守 GPL 条款。社区分类规则保留各自许可证和来源信息。v2fly/domain-list-community 与 NextDNS/services 均为 MIT，详见 [规则来源与重建](rules/README.md)。
 
 ## 清空历史记录
 
@@ -28,7 +28,7 @@ Netify 在路由器 LAN 接口识别连接，通过本地 socket 交给采集器
 - 页面下载在前、上传在后；应用和设备服务端分页；站点明细展示前 5 个但不删除底层记录。
 - 已识别的 TCP REDIRECT 连接按原设备归属、校正方向并选取单一方向分支；不解密 VPN。迟到代理映射仍有已知去重边界，见发布准备。
 
-## 0.6.0 运行与验收
+## 0.6.2 运行与验收
 
 - 缓存命中后校验各类计数、隧道归属和分类依据。出现不一致就回到原始统计重算。展开应用按主机合并各协议、不同原生标签的贡献，然后保留前五个主机。历史 IP 查询保留当时地址。
 - 本地服务要先核对内核的本机投递路由。检查双向未翻译的连接元组、进程套接字和监听，在没有 NAT 冲突时才采用证据。代理端口仍须等待精确映射。每条等待中的上报有独立的 40 秒时限。
@@ -109,7 +109,7 @@ LuCI 在 `summary` 的 `expanded` 参数中传入 JSON 字符串，例如 `{"app
 
 ### 运行与构建
 
-安装和升级见[安装指南](../INSTALL.md)。0.6.0 使用 `packaging/native/` 内的服务和 RPC 入口。LuCI 使用原来的两个 ubus 对象。设备配置由 `packaging/netify-stats.keep` 保留，数据库、状态和日志仍留在 `/tmp`。转发条件与独立计量边界见[Anti-PCDN 设计](../docs/anti-pcdn-design.md#r14-转发路径与身份确认)。
+安装和升级见[安装指南](../INSTALL.md)。0.6.2 使用 `packaging/native/` 内的服务和 RPC 入口。LuCI 使用原来的两个 ubus 对象。设备配置由 `packaging/netify-stats.keep` 保留，数据库、状态和日志仍留在 `/tmp`。转发条件与独立计量边界见[Anti-PCDN 设计](../docs/anti-pcdn-design.md#r14-转发路径与身份确认)。
 
 目标机通过 OpenWrt SDK 构建。将 `packaging/source-files.txt` 中的文件按相对路径放入 SDK 的 `package/luci-app-netify-stats`。安装所需 feeds、选择目标后执行 `make package/luci-app-netify-stats/compile V=s`。完整步骤见[构建工作流](../.github/workflows/package-release.yml)。目标机依赖由 Makefile 声明，SDK 文件清单和安装内容由 `packaging/check_preparation.py` 核对。
 
@@ -134,7 +134,7 @@ node test_anti_pcdn_ui.cjs
 python3 packaging/check_preparation.py
 ```
 
-检查工具不生成包。给 `packaging/check_preparation.py` 加上 `--release 产物目录` 可核对 12 个架构附件、更新清单和校验和。迟到代理映射回归可单独运行 `python3 reproduce_late_original.py`，成功时退出 0。
+检查工具不生成包。给 `packaging/check_preparation.py` 加上 `--release 产物目录` 可核对 4 个下载入口和 6 个更新器原生包、更新清单和校验和。迟到代理映射回归可单独运行 `python3 reproduce_late_original.py`，成功时退出 0。
 
 模拟接口与进程状态的单元测试不读取开发机的真实 Linux 状态。两项验证 `/proc` 与真实 fork/exec 交接的升级器测试只在 Linux 执行；macOS 会明确跳过，发布验证仍须在 Linux 完整运行。
 

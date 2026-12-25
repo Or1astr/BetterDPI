@@ -69,7 +69,7 @@ def sandbox(probe):
         (root/'sys/class/net/lan').mkdir()
         device_names = {'m00':'Local','192.0.2.5':'Local','m12':'Current','192.0.2.3':'Current'}
         stack.enter_context(patch.object(storage,'CONFIG_PATH',str(cfg)))
-        stack.enter_context(patch.multiple(rpc, DB_PATH=str(dbpath), VERSION='0.6.0',
+        stack.enter_context(patch.multiple(rpc, DB_PATH=str(dbpath), VERSION='0.6.2',
                 COLLECTOR_STATUS=str(dbpath.parent/'status.json'),
                 control_status=lambda enabled:{'enabled':enabled}, read_status=lambda _:{},
                 device_names=lambda:device_names, interface_choices=lambda:['lan','uplink'],
